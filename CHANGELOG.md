@@ -7,17 +7,21 @@ All notable changes to **NanoAmp** will be documented in this file.
 ### Added
 - Classic **Winamp 2.x** dark-metallic cross-platform GUI built with pure Rust (`egui` / `eframe`).
 - Single standalone zero-dependency **mono-exe** build (static MSVC CRT + stripped release symbols on Windows) with optional portable mode (`nanoamp.json` / `.portable`).
-- Cross-platform audio engine (`rodio` + `symphonia`) supporting `MP3`, `FLAC`, `WAV`, `OGG`, `M4A`, `AAC`, `OPUS` with seeking, volume, stereo balance, shuffle, and repeat (`Off` / `All` / `One`).
-- Lock-free **10-band Graphic Equalizer** (`60 Hz` – `16 kHz` + Preamp, live frequency curve graph, 10 built-in presets, soft limiter).
-- Real-time **FFT Spectrum Analyzer** (20 segmented Winamp bars with falling peak caps) and **Oscilloscope** mode.
+- Cross-platform audio engine (`rodio` + `symphonia`) on an isolated background worker thread supporting `MP3`, `FLAC`, `WAV`, `OGG`, `M4A`, `AAC`, `OPUS` with live **Audio Output Device selector (`OUT:`)**, sample-heartbeat disconnect watchdog with automatic System Default fallback, seeking, volume, stereo balance, shuffle, and repeat (`Off` / `All` / `One`, with amber LED distinction on `REP: 1`).
+- Pure-Rust **Internet Radio Streaming (`RAD`)**:
+  - Zero-dependency HTTP/HTTPS (`ureq` + `rustls`) & `symphonia` live decoder supporting Icecast, SHOUTcast (including legacy `ICY 200 OK`), `MP3`, `AAC/ADTS`, `OGG/Vorbis`, `FLAC`, `.pls`/`.m3u` playlists, and HLS `.m3u8`/`.ts` streams.
+  - Inline **ICY metadata** demuxer displaying live `StreamTitle` now-playing info in the Winamp marquee, live bitrate/codec badges, and a dedicated Radio Station card in the Inspector panel.
+  - Preloaded with **470+ curated stations across 16 genres** from [deroverda/recommended-radio-streams](https://github.com/deroverda/recommended-radio-streams) (CC0), one-click live GitHub sync (`↻ SYNC`) with local cache (`radio_directory.json`), genre filter, `+ URL` custom stream/playlist import, and dedicated radio favorites (`★`).
+- Lock-free **10-band Graphic Equalizer** (`60 Hz` – `16 kHz` + Preamp, live frequency curve graph, 10 built-in presets, soft limiter) active on both local files and live radio streams.
+- Real-time **FFT Spectrum Analyzer** (20 segmented Winamp bars with falling peak caps) and **Oscilloscope** mode in a compact top-left LCD (single-click cycles visualizer mode, double-click toggles the play-arrow/time row).
 - **AI Prompt, Lyrics & Tag Inspector**:
   - Smart extraction of `Style`, `Production`, `Negative tags`, and arrangement cues from `USLT` / `TXXX` / `COMM`.
   - Pure-Rust **C2PA** (`GEOB` JUMBF/CBOR) provenance parser extracting provider, exact Suno model version (e.g. `chirp-auk-turbo-t2`), creation timestamp, and song ID.
   - Clickable `Suno ↗` link from `WOAS` (with automatic NUL-byte sanitization).
   - Embedded `APIC` cover art thumbnail & full raw ID3v2/Vorbis/MP4 tag viewer.
   - Automatic sidecar `.json` / `.txt` prompt detection.
-- High-performance **Playlist Editor** with background recursive folder scanning, drag & drop, instant multi-field search (including prompt/style/model), and sorting.
-- Frameless borderless Winamp chassis (draggable titlebar, edge/corner resize, `_`/`×` window controls) with two switchable themes: **NanoAmp** and **NanoAmp Classic** (Winamp 2.x tribute).
+- High-performance **Playlist Editor** (`FILES` / `RADIO` mode switch) with background recursive folder scanning, drag & drop, per-row **Favorites (`★`)** with **Favorites-Only** playback rotation (`☆ FAV` / `F`), instant multi-field search (including prompt/style/model), and sorting.
+- Frameless borderless Winamp chassis with smooth multi-monitor Win32 dragging across negative-X/mixed-DPI screens, `0%`–`100%` opacity slider (`α`), exact measured window height fitting, and two switchable themes: **NanoAmp** (brushed dark-metal hardware style with corner screws and steel brackets) and **NanoAmp Classic** (Winamp 2.x tribute).
 - Native embedded Windows executable icon (`assets/nanoamp.ico` via `build.rs` + `rc.exe`) and runtime cross-platform window icon.
 - Lyrics-first default inspector view and automatic playlist centering to keep the currently playing track visible on screen.
 - Classic Winamp ergonomics: **Windowshade** single-row mini mode (`Ctrl+W`), **Always on Top** (`Ctrl+A`), **Jump to File** (`J`), `.m3u`/`.m3u8` playlist import/export, and classic `Z/X/C/V/B` shortcuts.

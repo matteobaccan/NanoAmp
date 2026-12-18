@@ -4,6 +4,7 @@
 // License: MIT (see LICENSE file for details)
 
 use crate::i18n::Language;
+use crate::radio::RadioStation;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -91,6 +92,9 @@ pub struct AppConfig {
     pub windowshade: bool,
     pub favorites: BTreeSet<PathBuf>,
     pub favorites_only: bool,
+    pub favorite_radios: BTreeSet<String>,
+    pub custom_radios: Vec<RadioStation>,
+    pub radio_favorites_only: bool,
 }
 
 impl Default for AppConfig {
@@ -119,6 +123,9 @@ impl Default for AppConfig {
             windowshade: false,
             favorites: BTreeSet::new(),
             favorites_only: false,
+            favorite_radios: BTreeSet::new(),
+            custom_radios: Vec::new(),
+            radio_favorites_only: false,
         }
     }
 }
@@ -146,6 +153,21 @@ impl AppConfig {
     /// - If `nanoamp.json` or `.portable` exists next to the executable,
     ///   stores config right alongside `nanoamp.exe` (100% USB/portable).
     /// - Otherwise uses the standard OS user config directory.
+    /// Returns the portable-aware directory where NanoAmp stores config & cached radio lists.
+    pub fn storage_dir() -> Option<PathBuf> {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let portable_cfg = exe_dir.join("nanoamp.json");
+                let portable_flag = exe_dir.join(".portable");
+                if portable_cfg.exists() || portable_flag.exists() {
+                    return Some(exe_dir.to_path_buf());
+                }
+            }
+        }
+        let dirs = ProjectDirs::from("com", "nanoamp", "NanoAmp")?;
+        Some(dirs.config_dir().to_path_buf())
+    }
+
     fn config_path() -> Option<PathBuf> {
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {

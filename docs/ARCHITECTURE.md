@@ -11,34 +11,38 @@ NanoAmp is designed around four core principles:
 
 ```text
 src/
-├── main.rs        # Native entry point, CLI path handling, embedded window icon
-├── config.rs      # Persistent & portable JSON configuration (volume, EQ, language, UI toggles)
+├── main.rs        # Native entry point, CLI path & --screenshot handling, embedded window icon
+├── config.rs      # Persistent & portable JSON configuration (volume, EQ, favorites, custom radios, UI toggles)
 ├── i18n.rs        # Zero-dependency compile-time UI localization (10 languages)
 ├── metadata.rs    # ID3v2, Lofty, C2PA (GEOB/JUMBF/CBOR), Suno/AI prompt & sidecar parser
+├── radio.rs       # Internet radio directory, GitHub sync, HTTP/HTTPS/ICY/PLS/HLS streamer & Symphonia source
 ├── dsp.rs         # Lock-free atomic DSP bridge, 10-band RBJ biquad EQ, 1024-pt FFT analyzer
-├── audio.rs       # Cross-platform playback engine (rodio + symphonia + WinampDspSource)
+├── audio.rs       # Isolated background audio worker thread, device switching & disconnect watchdog
+├── win_drag.rs    # Multi-monitor mixed-DPI physical-pixel borderless window dragger
 └── ui/
-    └── mod.rs     # Winamp 2.x Classic dark-metallic egui interface, Windowshade, LCD & drawers
+    ├── theme.rs   # Theme palettes (NanoAmp hardware chrome & NanoAmp Classic Winamp 2.x) + opacity scaling
+    └── mod.rs     # Borderless Winamp egui interface, Windowshade, LCD, EQ, AI Inspector, Playlist & Radio
 ```
 
 ## Audio & DSP Pipeline
 
 ```text
-Audio File (MP3 / FLAC / WAV / OGG / M4A / AAC / OPUS)
-  │
-  ▼
-rodio::Decoder (Symphonia pure-Rust decoder, supports seek)
-  │  i16 interleaved samples
-  ▼
+Local Audio File (MP3/FLAC/WAV/OGG/M4A/AAC)    OR    Live Internet Radio (HTTP/HTTPS/ICY/PLS/HLS)
+  │                                                    │  ureq + rustls (or raw ICY v1) -> IcyStreamReader / HlsStreamReader
+  ▼                                                    ▼  -> 256 KB BufferedStreamReader -> SymphoniaStreamSource
+rodio::Decoder (Symphonia, seekable)            SymphoniaStreamSource (Symphonia, non-seekable live)
+  │  i16 interleaved samples                           │  i16 interleaved samples
+  └──────────────────────────┬─────────────────────────┘
+                             ▼
 WinampDspSource (custom rodio::Source wrapper)
   ├── Convert i16 -> f32
   ├── Check SharedDspParams atomic generation counter
   │     └── Recompute 10-band stereo RBJ peaking biquad coefficients only when changed
   ├── Apply Preamp + 10-band Graphic EQ (60 Hz .. 16 kHz) + soft tanh limiter
-  ├── Tap post-EQ mono mix into 64-sample batch -> try_lock ring buffer (1024 samples)
+  ├── Tap post-EQ mono mix into 64-sample batch -> try_lock ring buffer (1024 samples) + sample heartbeat
   ├── Apply Stereo Balance (L/R pan) & Master Volume
   ▼
-rodio::Sink -> cpal (WASAPI / CoreAudio / ALSA / PulseAudio / PipeWire)
+Isolated Audio Worker Thread: rodio::Sink -> cpal (WASAPI / CoreAudio / ALSA / PulseAudio / PipeWire)
 ```
 
 ### 10-Band Graphic Equalizer
@@ -52,6 +56,12 @@ rodio::Sink -> cpal (WASAPI / CoreAudio / ALSA / PulseAudio / PipeWire)
 - Bins are grouped logarithmically from `45 Hz` to `16.5 kHz` into **20 Winamp-style segmented bars** with smooth gravity falloff and peak-hold caps.
 - When paused or stopped, bars fall gently to zero and UI repaint cadence drops to `250 ms` (~0% CPU idle).
 
+## Internet Radio Streaming Pipeline
+- **Directory & Sync** (`src/radio.rs`): Embeds a compact CC0 snapshot (`assets/recommended-radio-streams.m3u`, ~54 KB) from `deroverda/recommended-radio-streams` for instant offline startup, and fetches all 16 per-genre `.m3u` playlists in parallel on `↻ SYNC`, caching the result in `radio_directory.json` alongside `config.json`.
+- **Protocol Support**: Uses pure-Rust `ureq` + `rustls` + `webpki-roots` (no OpenSSL or external DLLs) with automatic raw-TCP fallback for vintage SHOUTcast v1 `ICY 200 OK` servers, recursive `.pls` / `.m3u` resolution, and a pure-Rust HLS `.m3u8` segment streamer with MPEG-TS (`.ts`) audio elementary-stream extraction.
+- **ICY Metadata & Buffering**: `IcyStreamReader` strips inline metadata blocks every `icy-metaint` bytes and updates `LiveStreamInfo.now_playing` atomically, while `BufferedStreamReader` prefetches into a 256 KB ring buffer on a dedicated reader thread with instant cancellation via an `AtomicBool` flag when switching or stopping stations.
+- **Disconnect Resilience** (`src/audio.rs`): `OutputStream` and `Sink` live exclusively on an isolated background worker thread so a stalled or unplugged USB/Bluetooth/HDMI device can never freeze the GUI; a sample-heartbeat watchdog automatically falls back to `System Default` and resumes playback.
+
 ## Metadata Scanning Strategy
 To keep large libraries (hundreds or thousands of MP3s) instant:
 - Folder scanning runs on a dedicated background thread (`walkdir` + `std::sync::mpsc`) streaming `TrackSummary` entries incrementally into the playlist.
@@ -64,5 +74,5 @@ NanoAmp is pinned to **Rust 1.100.1** (`rust-toolchain.toml`) and aggressively o
 - **Feature pruning**: disables unused features (`accesskit`, `persistence`, `web_screen_reader`, `bmp`/`gif`, unused audio codecs) while keeping full `MP3/FLAC/WAV/OGG/AAC/M4A` playback and embedded fonts.
 - **Windows static standalone linking** (`.cargo/config.toml`): links the MSVC C runtime statically (`+crt-static`) with `/OPT:REF` and `/OPT:ICF` (identical COMDAT folding), so `nanoamp.exe` depends strictly on built-in Windows OS DLLs.
 - **Portable configuration** (`src/config.rs`):
-  1. If `nanoamp.json` or `.portable` exists in the same folder as the `nanoamp` executable, configuration is read from and written to `<exe_dir>/nanoamp.json`.
-  2. Otherwise, configuration is stored cleanly in the standard OS user config directory (`%APPDATA%\nanoamp\NanoAmp\config.json` on Windows, `~/.config/nanoamp/config.json` on Linux, `~/Library/Application Support/com.nanoamp.NanoAmp/config.json` on macOS).
+  1. If `nanoamp.json` or `.portable` exists in the same folder as the `nanoamp` executable, configuration (`nanoamp.json`) and cached radio directory (`radio_directory.json`) are stored right next to the binary.
+  2. Otherwise, files are stored cleanly in the standard OS user config directory (`%APPDATA%\nanoamp\NanoAmp\config\` on Windows, `~/.config/nanoamp/` on Linux, `~/Library/Application Support/com.nanoamp.NanoAmp/` on macOS).

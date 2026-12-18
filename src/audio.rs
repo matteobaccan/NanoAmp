@@ -4,6 +4,7 @@
 // License: MIT (see LICENSE file for details)
 
 use crate::dsp::{AudioTap, GraphicEqBank, SharedDspParams};
+use crate::radio::{open_live_stream_source, LiveStreamInfo, RadioStation};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::source::SeekError;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
@@ -207,6 +208,11 @@ enum AudioCmd {
         start_pos: Duration,
         start_paused: bool,
     },
+    PlayStream {
+        url: String,
+        info: Arc<Mutex<LiveStreamInfo>>,
+        stop_flag: Arc<AtomicBool>,
+    },
     Pause,
     Resume,
     Stop,
@@ -218,6 +224,8 @@ struct WorkerShared {
     state: AtomicU8,
     pos_ms: AtomicU64,
     finished: AtomicBool,
+    buffering: AtomicBool,
+    is_stream: AtomicBool,
     heartbeat: Arc<AtomicU64>,
     last_error: Mutex<Option<String>>,
 }
@@ -228,6 +236,8 @@ impl WorkerShared {
             state: AtomicU8::new(PlaybackState::Stopped.to_u8()),
             pos_ms: AtomicU64::new(0),
             finished: AtomicBool::new(false),
+            buffering: AtomicBool::new(false),
+            is_stream: AtomicBool::new(false),
             heartbeat: Arc::new(AtomicU64::new(0)),
             last_error: Mutex::new(None),
         })
@@ -256,6 +266,7 @@ fn spawn_audio_worker(
         let mut stream_opt: Option<OutputStream> = None;
         let mut handle_opt: Option<OutputStreamHandle> = None;
         let mut sink_opt: Option<Sink> = None;
+        let mut current_stream_stop: Option<Arc<AtomicBool>> = None;
 
         match open_output_stream(device_name.as_deref()) {
             Ok((stream, handle)) => {
@@ -290,12 +301,17 @@ fn spawn_audio_worker(
                         }
                     }
 
-                    // Stop any previous sink cleanly
+                    // Stop any previous sink or stream cleanly
+                    if let Some(flag) = current_stream_stop.take() {
+                        flag.store(true, Ordering::Release);
+                    }
                     if let Some(old) = sink_opt.take() {
                         old.stop();
                     }
                     tap.clear();
                     shared_bg.finished.store(false, Ordering::Release);
+                    shared_bg.buffering.store(false, Ordering::Release);
+                    shared_bg.is_stream.store(false, Ordering::Release);
 
                     let file = match File::open(&path) {
                         Ok(f) => f,
@@ -359,6 +375,101 @@ fn spawn_audio_worker(
                     shared_bg.set_error(None);
                     sink_opt = Some(sink);
                 }
+                Ok(AudioCmd::PlayStream {
+                    url,
+                    info,
+                    stop_flag,
+                }) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Some(flag) = current_stream_stop.take() {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if let Some(old) = sink_opt.take() {
+                        old.stop();
+                    }
+                    tap.clear();
+                    shared_bg.finished.store(false, Ordering::Release);
+                    shared_bg.is_stream.store(true, Ordering::Release);
+                    shared_bg.buffering.store(true, Ordering::Release);
+                    current_stream_stop = Some(Arc::clone(&stop_flag));
+
+                    if handle_opt.is_none() {
+                        match open_output_stream(device_name.as_deref()) {
+                            Ok((stream, handle)) => {
+                                stream_opt = Some(stream);
+                                handle_opt = Some(handle);
+                            }
+                            Err(e) => {
+                                shared_bg.set_error(Some(e));
+                                shared_bg.buffering.store(false, Ordering::Release);
+                                shared_bg
+                                    .state
+                                    .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
+                                if let Ok(mut g) = info.lock() {
+                                    g.buffering = false;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    let stream_src =
+                        match open_live_stream_source(&url, Arc::clone(&info), Arc::clone(&stop_flag))
+                        {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    shared_bg.set_error(Some(e));
+                                    shared_bg.buffering.store(false, Ordering::Release);
+                                    shared_bg
+                                        .state
+                                        .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
+                                }
+                                if let Ok(mut g) = info.lock() {
+                                    g.buffering = false;
+                                }
+                                continue;
+                            }
+                        };
+
+                    if stop_flag.load(Ordering::Acquire) {
+                        continue;
+                    }
+
+                    let Some(handle) = handle_opt.as_ref() else {
+                        shared_bg.buffering.store(false, Ordering::Release);
+                        continue;
+                    };
+                    let sink = match Sink::try_new(handle) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            shared_bg.set_error(Some(format!("Audio sink error: {e}")));
+                            shared_bg.buffering.store(false, Ordering::Release);
+                            shared_bg
+                                .state
+                                .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
+                            continue;
+                        }
+                    };
+
+                    let source = WinampDspSource::new(
+                        stream_src,
+                        Arc::clone(&dsp),
+                        Arc::clone(&tap),
+                        Arc::clone(&shared_bg.heartbeat),
+                    );
+                    sink.append(source);
+                    sink.play();
+                    shared_bg.pos_ms.store(0, Ordering::Release);
+                    shared_bg.buffering.store(false, Ordering::Release);
+                    shared_bg
+                        .state
+                        .store(PlaybackState::Playing.to_u8(), Ordering::Release);
+                    shared_bg.set_error(None);
+                    sink_opt = Some(sink);
+                }
                 Ok(AudioCmd::Pause) => {
                     if let Some(sink) = &sink_opt {
                         sink.pause();
@@ -376,12 +487,16 @@ fn spawn_audio_worker(
                     }
                 }
                 Ok(AudioCmd::Stop) => {
+                    if let Some(flag) = current_stream_stop.take() {
+                        flag.store(true, Ordering::Release);
+                    }
                     if let Some(sink) = sink_opt.take() {
                         sink.stop();
                     }
                     tap.clear();
                     shared_bg.pos_ms.store(0, Ordering::Release);
                     shared_bg.finished.store(false, Ordering::Release);
+                    shared_bg.buffering.store(false, Ordering::Release);
                     shared_bg
                         .state
                         .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
@@ -398,6 +513,9 @@ fn spawn_audio_worker(
                     }
                 }
                 Ok(AudioCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(flag) = current_stream_stop.take() {
+                        flag.store(true, Ordering::Release);
+                    }
                     if let Some(sink) = sink_opt.take() {
                         sink.stop();
                     }
@@ -413,7 +531,13 @@ fn spawn_audio_worker(
                 let st = PlaybackState::from_u8(shared_bg.state.load(Ordering::Acquire));
                 if st == PlaybackState::Playing {
                     if sink.empty() {
-                        shared_bg.finished.store(true, Ordering::Release);
+                        sink_opt = None;
+                        if shared_bg.is_stream.load(Ordering::Acquire) {
+                            shared_bg.set_error(Some("Radio stream ended".to_string()));
+                        } else {
+                            shared_bg.finished.store(true, Ordering::Release);
+                        }
+                        shared_bg.buffering.store(false, Ordering::Release);
                         shared_bg
                             .state
                             .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
@@ -438,6 +562,10 @@ pub struct AudioEngine {
     pub tap: Arc<AudioTap>,
     selected_device: Option<String>,
     current_path: Option<PathBuf>,
+    current_stream_station: Option<RadioStation>,
+    active_stream_stop: Option<Arc<AtomicBool>>,
+    live_info: Option<Arc<Mutex<LiveStreamInfo>>>,
+    was_buffering: bool,
     last_heartbeat: u64,
     last_heartbeat_at: Instant,
     play_started_at: Instant,
@@ -461,6 +589,10 @@ impl AudioEngine {
             tap,
             selected_device: device_name,
             current_path: None,
+            current_stream_station: None,
+            active_stream_stop: None,
+            live_info: None,
+            was_buffering: false,
             last_heartbeat: 0,
             last_heartbeat_at: now,
             play_started_at: now,
@@ -469,9 +601,16 @@ impl AudioEngine {
         }
     }
 
+    fn cancel_active_stream(&mut self) {
+        if let Some(flag) = self.active_stream_stop.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     fn respawn_worker(&mut self, device_name: Option<String>) {
         // Signal old worker to shut down asynchronously and immediately detach it —
         // even if WASAPI blocks tearing down a disconnected device, the UI never freezes!
+        self.cancel_active_stream();
         let _ = self.tx.send(AudioCmd::Shutdown);
         self.tap.clear();
         let (tx, shared) = spawn_audio_worker(
@@ -482,6 +621,7 @@ impl AudioEngine {
         self.tx = tx;
         self.shared = shared;
         self.selected_device = device_name;
+        self.was_buffering = false;
         self.last_heartbeat = 0;
         self.last_heartbeat_at = Instant::now();
         self.play_started_at = Instant::now();
@@ -508,29 +648,21 @@ impl AudioEngine {
         start_pos: Duration,
         start_paused: bool,
     ) -> Result<(), String> {
+        self.cancel_active_stream();
+        self.current_stream_station = None;
+        self.live_info = None;
+        self.was_buffering = false;
         self.current_path = Some(path.to_path_buf());
         self.recovery_attempted = false;
         self.last_heartbeat = self.shared.heartbeat.load(Ordering::Relaxed);
         self.last_heartbeat_at = Instant::now();
         self.play_started_at = Instant::now();
-        self.shared.finished.store(false, Ordering::Release);
-        self.shared.pos_ms.store(start_pos.as_millis() as u64, Ordering::Release);
-        self.shared.state.store(
-            if start_paused {
-                PlaybackState::Paused.to_u8()
-            } else {
-                PlaybackState::Playing.to_u8()
-            },
-            Ordering::Release,
-        );
-
         let cmd = AudioCmd::Play {
             path: path.to_path_buf(),
             start_pos,
             start_paused,
         };
         if self.tx.send(cmd).is_err() {
-            // Worker died unexpectedly — respawn transparently
             let dev = self.selected_device.clone();
             self.respawn_worker(dev);
             let _ = self.tx.send(AudioCmd::Play {
@@ -539,8 +671,89 @@ impl AudioEngine {
                 start_paused,
             });
         }
+        // Set optimistic UI state AFTER enqueuing Play so the worker cannot observe
+        // Playing against an old empty sink before receiving the Play command.
+        self.shared.is_stream.store(false, Ordering::Release);
+        self.shared.buffering.store(false, Ordering::Release);
+        self.shared.finished.store(false, Ordering::Release);
+        self.shared
+            .pos_ms
+            .store(start_pos.as_millis() as u64, Ordering::Release);
+        self.shared.state.store(
+            if start_paused {
+                PlaybackState::Paused.to_u8()
+            } else {
+                PlaybackState::Playing.to_u8()
+            },
+            Ordering::Release,
+        );
         self.last_error = None;
         Ok(())
+    }
+
+    pub fn play_stream(&mut self, station: &RadioStation) -> Result<(), String> {
+        self.cancel_active_stream();
+        self.current_path = None;
+        self.current_stream_station = Some(station.clone());
+        self.recovery_attempted = false;
+
+        let info = Arc::new(Mutex::new(LiveStreamInfo {
+            station_name: station.name.clone(),
+            now_playing: None,
+            genre: Some(station.genre.clone()),
+            bitrate_kbps: 0,
+            sample_rate_hz: 0,
+            channels: 2,
+            codec_badge: "LIVE".to_string(),
+            homepage: station.homepage.clone(),
+            buffering: true,
+        }));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        self.live_info = Some(Arc::clone(&info));
+        self.active_stream_stop = Some(Arc::clone(&stop_flag));
+        self.was_buffering = true;
+        self.last_heartbeat = self.shared.heartbeat.load(Ordering::Relaxed);
+        self.last_heartbeat_at = Instant::now();
+        self.play_started_at = Instant::now();
+
+        let cmd = AudioCmd::PlayStream {
+            url: station.url.clone(),
+            info: Arc::clone(&info),
+            stop_flag: Arc::clone(&stop_flag),
+        };
+        if self.tx.send(cmd).is_err() {
+            let dev = self.selected_device.clone();
+            self.respawn_worker(dev);
+            self.active_stream_stop = Some(Arc::clone(&stop_flag));
+            let _ = self.tx.send(AudioCmd::PlayStream {
+                url: station.url.clone(),
+                info,
+                stop_flag,
+            });
+        }
+        self.shared.is_stream.store(true, Ordering::Release);
+        self.shared.buffering.store(true, Ordering::Release);
+        self.shared.finished.store(false, Ordering::Release);
+        self.shared.pos_ms.store(0, Ordering::Release);
+        self.shared
+            .state
+            .store(PlaybackState::Playing.to_u8(), Ordering::Release);
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn is_live_stream(&self) -> bool {
+        self.shared.is_stream.load(Ordering::Acquire)
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.shared.buffering.load(Ordering::Acquire)
+    }
+
+    pub fn live_info(&self) -> Option<LiveStreamInfo> {
+        self.live_info
+            .as_ref()
+            .and_then(|arc| arc.lock().ok().map(|g| g.clone()))
     }
 
     pub fn pause(&mut self) {
@@ -565,10 +778,12 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
+        self.cancel_active_stream();
         self.shared
             .state
             .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
         self.shared.finished.store(false, Ordering::Release);
+        self.shared.buffering.store(false, Ordering::Release);
         self.shared.pos_ms.store(0, Ordering::Release);
         self.tap.clear();
         let _ = self.tx.send(AudioCmd::Stop);
@@ -606,6 +821,21 @@ impl AudioEngine {
             return None;
         }
 
+        // Never trip the hardware-disconnect watchdog while an Internet radio stream is connecting/buffering!
+        if self.shared.buffering.load(Ordering::Acquire) {
+            self.was_buffering = true;
+            self.last_heartbeat_at = Instant::now();
+            self.play_started_at = Instant::now();
+            return None;
+        }
+        if self.was_buffering {
+            self.was_buffering = false;
+            self.last_heartbeat = self.shared.heartbeat.load(Ordering::Relaxed);
+            self.last_heartbeat_at = Instant::now();
+            self.play_started_at = Instant::now();
+            return None;
+        }
+
         let hb = self.shared.heartbeat.load(Ordering::Relaxed);
         if hb != self.last_heartbeat {
             self.last_heartbeat = hb;
@@ -614,28 +844,36 @@ impl AudioEngine {
             return None;
         }
 
-        // If playing for >1.4s with zero audio samples pulled, the output device died/disconnected!
+        // If playing for >1.4s with zero audio samples pulled (or >4s for a live radio stream),
+        // the output device died/disconnected!
+        let stall_limit = if self.is_live_stream() { 4000 } else { 1400 };
         let stalled_ms = self.last_heartbeat_at.elapsed().as_millis();
         let since_start_ms = self.play_started_at.elapsed().as_millis();
-        if stalled_ms > 1400 && since_start_ms > 1400 {
+        if stalled_ms > stall_limit && since_start_ms > stall_limit {
             let resume_pos = self.position();
             if !self.recovery_attempted {
                 self.recovery_attempted = true;
-                self.respawn_worker(None); // Fall back cleanly to current OS System Default
-                if let Some(path) = self.current_path.clone() {
-                    let _ = self.tx.send(AudioCmd::Play {
-                        path,
-                        start_pos: resume_pos,
-                        start_paused: false,
-                    });
-                    self.shared
-                        .state
-                        .store(PlaybackState::Playing.to_u8(), Ordering::Release);
-                    self.shared
-                        .pos_ms
-                        .store(resume_pos.as_millis() as u64, Ordering::Release);
-                    self.last_heartbeat_at = Instant::now();
-                    self.play_started_at = Instant::now();
+                if let Some(station) = self.current_stream_station.clone() {
+                    self.respawn_worker(None);
+                    let _ = self.play_stream(&station);
+                    self.recovery_attempted = true;
+                } else {
+                    self.respawn_worker(None); // Fall back cleanly to current OS System Default
+                    if let Some(path) = self.current_path.clone() {
+                        let _ = self.tx.send(AudioCmd::Play {
+                            path,
+                            start_pos: resume_pos,
+                            start_paused: false,
+                        });
+                        self.shared
+                            .state
+                            .store(PlaybackState::Playing.to_u8(), Ordering::Release);
+                        self.shared
+                            .pos_ms
+                            .store(resume_pos.as_millis() as u64, Ordering::Release);
+                        self.last_heartbeat_at = Instant::now();
+                        self.play_started_at = Instant::now();
+                    }
                 }
                 return Some("Audio device disconnected — switched to System Default".to_string());
             } else {
@@ -657,6 +895,7 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         // Non-blocking shutdown so closing NanoAmp never hangs on a dead audio device
+        self.cancel_active_stream();
         let _ = self.tx.send(AudioCmd::Shutdown);
     }
 }

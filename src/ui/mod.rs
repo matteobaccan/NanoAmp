@@ -16,6 +16,10 @@ use crate::metadata::{
     format_duration, is_supported_audio_file, read_track_details, read_track_summary, TrackDetails,
     TrackSummary,
 };
+use crate::radio::{
+    fetch_recommended_directory, import_stations_from_url, load_cached_directory, LiveStreamInfo,
+    RadioStation, RECOMMENDED_REPO_URL,
+};
 use crate::win_drag::WindowDragger;
 use eframe::egui;
 use egui::{
@@ -34,6 +38,12 @@ enum PromptTab {
     PromptStyle,
     Lyrics,
     RawTags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaylistViewMode {
+    Files,
+    Radio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +93,25 @@ pub struct NanoAmpApp {
     scan_count: usize,
     active_folder: Option<PathBuf>,
 
+    // Internet Radio directory & live streaming state
+    playlist_mode: PlaylistViewMode,
+    radio_directory: Vec<RadioStation>,
+    radio_all: Vec<RadioStation>,
+    radio_filtered_indices: Vec<usize>,
+    radio_genres: Vec<String>,
+    radio_selected_genre: Option<String>,
+    radio_filter_query: String,
+    playing_radio_idx: Option<usize>,
+    inspected_radio_idx: Option<usize>,
+    scroll_to_playing_radio: bool,
+    radio_sync_rx: Option<Receiver<Result<Vec<RadioStation>, String>>>,
+    radio_syncing: bool,
+    radio_import_rx: Option<Receiver<Result<Vec<RadioStation>, String>>>,
+    radio_importing: bool,
+    show_add_radio_bar: bool,
+    add_radio_url: String,
+    add_radio_name: String,
+
     // UI transient state
     prompt_tab: PromptTab,
     seeking_preview: Option<f32>,
@@ -126,6 +155,7 @@ impl NanoAmpApp {
         );
         let audio = AudioEngine::new(Arc::clone(&dsp), config.output_device.clone());
         let devices_rx = Some(spawn_device_list_fetch());
+        let radio_directory = load_cached_directory();
 
         let mut app = Self {
             active_folder: config.last_folder.clone(),
@@ -145,6 +175,23 @@ impl NanoAmpApp {
             scan_rx: None,
             scanning: false,
             scan_count: 0,
+            playlist_mode: PlaylistViewMode::Files,
+            radio_directory,
+            radio_all: Vec::new(),
+            radio_filtered_indices: Vec::new(),
+            radio_genres: Vec::new(),
+            radio_selected_genre: None,
+            radio_filter_query: String::new(),
+            playing_radio_idx: None,
+            inspected_radio_idx: None,
+            scroll_to_playing_radio: false,
+            radio_sync_rx: None,
+            radio_syncing: false,
+            radio_import_rx: None,
+            radio_importing: false,
+            show_add_radio_bar: false,
+            add_radio_url: String::new(),
+            add_radio_name: String::new(),
             prompt_tab: PromptTab::Lyrics,
             seeking_preview: None,
             marquee_offset: 0.0,
@@ -166,6 +213,8 @@ impl NanoAmpApp {
             started_at: Instant::now(),
             vis_pending_click: None,
         };
+
+        app.rebuild_radio_list();
 
         if !initial_paths.is_empty() {
             app.ingest_paths(initial_paths, true);
@@ -217,14 +266,22 @@ impl NanoAmpApp {
     fn switch_output_device(&mut self, new_dev: Option<String>, ctx: &egui::Context) {
         let prev_state = self.audio.state();
         let prev_pos = self.audio.position();
+        let was_stream = self.audio.is_live_stream();
         let active_idx = self.playing_idx;
+        let active_radio = self.playing_radio_idx;
 
         self.config.output_device = new_dev.clone();
         self.mark_config_dirty();
 
         match self.audio.set_output_device(new_dev.clone()) {
             Ok(()) => {
-                if let Some(idx) = active_idx {
+                if was_stream && prev_state == PlaybackState::Playing {
+                    if let Some(ridx) = active_radio {
+                        if let Some(st) = self.radio_all.get(ridx).cloned() {
+                            let _ = self.audio.play_stream(&st);
+                        }
+                    }
+                } else if let Some(idx) = active_idx {
                     if prev_state == PlaybackState::Playing || prev_state == PlaybackState::Paused {
                         if let Some(track) = self.tracks.get(idx) {
                             let path = track.path.clone();
@@ -354,8 +411,12 @@ impl NanoAmpApp {
 
         if added {
             self.rebuild_filtered_indices();
-            if self.inspected_idx.is_none() && !self.tracks.is_empty() {
-                self.inspect_track(0, ctx);
+            if self.inspected_idx.is_none() {
+                if let Some(&first) = self.filtered_indices.first() {
+                    self.inspect_track(first, ctx);
+                } else if !self.config.favorites_only && !self.tracks.is_empty() {
+                    self.inspect_track(0, ctx);
+                }
             }
         }
 
@@ -363,7 +424,15 @@ impl NanoAmpApp {
             self.scanning = false;
             self.scan_rx = None;
             self.sort_tracks();
-            if self.inspected_idx.is_none() && !self.tracks.is_empty() {
+            if let Some(&first) = self.filtered_indices.first() {
+                let inspected_valid = self
+                    .inspected_idx
+                    .map(|i| self.filtered_indices.contains(&i))
+                    .unwrap_or(false);
+                if !inspected_valid {
+                    self.inspect_track(first, ctx);
+                }
+            } else if self.inspected_idx.is_none() && !self.config.favorites_only && !self.tracks.is_empty() {
                 self.inspect_track(0, ctx);
             }
             let s = self.tr();
@@ -448,22 +517,60 @@ impl NanoAmpApp {
         self.config.favorites_only = !self.config.favorites_only;
         self.rebuild_filtered_indices();
         self.mark_config_dirty();
+
         if self.config.favorites_only {
-            if self.audio.state() == PlaybackState::Playing {
-                let cur_is_fav = self
-                    .playing_idx
-                    .map(|i| self.filtered_indices.contains(&i))
-                    .unwrap_or(false);
-                if !cur_is_fav {
-                    if let Some(&first_fav) = self.filtered_indices.first() {
-                        self.play_track(first_fav, ctx);
+            if self.filtered_indices.is_empty() {
+                self.audio.stop();
+                self.playing_idx = None;
+                let msg = self.tr().pl_no_favorites;
+                self.set_toast(msg);
+                return;
+            }
+
+            let cur_playing_is_fav = self
+                .playing_idx
+                .map(|i| self.filtered_indices.contains(&i))
+                .unwrap_or(false);
+            let cur_inspected_is_fav = self
+                .inspected_idx
+                .map(|i| self.filtered_indices.contains(&i))
+                .unwrap_or(false);
+
+            let pick_fav = if self.config.shuffle && self.filtered_indices.len() > 1 {
+                self.shuffle_seed = self
+                    .shuffle_seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let p = (self.shuffle_seed >> 33) as usize % self.filtered_indices.len();
+                self.filtered_indices[p]
+            } else {
+                self.filtered_indices[0]
+            };
+
+            match self.audio.state() {
+                PlaybackState::Playing => {
+                    if !cur_playing_is_fav {
+                        self.play_track(pick_fav, ctx);
                     } else {
-                        self.audio.stop();
-                        let msg = self.tr().pl_no_favorites;
-                        self.set_toast(msg);
+                        self.scroll_to_playing = true;
                     }
-                } else {
-                    self.scroll_to_playing = true;
+                }
+                PlaybackState::Paused => {
+                    if !cur_playing_is_fav {
+                        self.audio.stop();
+                        self.playing_idx = None;
+                        self.inspect_track(pick_fav, ctx);
+                    } else {
+                        self.scroll_to_playing = true;
+                    }
+                }
+                PlaybackState::Stopped => {
+                    if !cur_playing_is_fav {
+                        self.playing_idx = None;
+                    }
+                    if !cur_inspected_is_fav {
+                        self.inspect_track(pick_fav, ctx);
+                    }
                 }
             }
         } else if self.playing_idx.is_some() {
@@ -476,6 +583,309 @@ impl NanoAmpApp {
             .iter()
             .filter(|t| self.config.favorites.contains(&t.path))
             .count()
+    }
+
+    fn rebuild_radio_list(&mut self) {
+        let playing_url = self
+            .playing_radio_idx
+            .and_then(|i| self.radio_all.get(i))
+            .map(|s| s.url.clone());
+        let inspected_url = self
+            .inspected_radio_idx
+            .and_then(|i| self.radio_all.get(i))
+            .map(|s| s.url.clone());
+
+        let mut merged = Vec::with_capacity(self.config.custom_radios.len() + self.radio_directory.len());
+        let mut seen = std::collections::HashSet::new();
+        for st in &self.config.custom_radios {
+            if seen.insert(st.url.clone()) {
+                merged.push(st.clone());
+            }
+        }
+        for st in &self.radio_directory {
+            if seen.insert(st.url.clone()) {
+                merged.push(st.clone());
+            }
+        }
+
+        let mut genres: Vec<String> = merged
+            .iter()
+            .map(|s| s.genre.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        genres.sort();
+
+        self.radio_all = merged;
+        self.radio_genres = genres;
+        self.playing_radio_idx =
+            playing_url.and_then(|u| self.radio_all.iter().position(|s| s.url == u));
+        self.inspected_radio_idx =
+            inspected_url.and_then(|u| self.radio_all.iter().position(|s| s.url == u));
+        if self.inspected_radio_idx.is_none() && !self.radio_all.is_empty() {
+            self.inspected_radio_idx = Some(0);
+        }
+        self.rebuild_radio_filtered_indices();
+    }
+
+    fn rebuild_radio_filtered_indices(&mut self) {
+        let q = self.radio_filter_query.trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let fav_only = self.config.radio_favorites_only;
+        let genre_filter = self.radio_selected_genre.as_deref();
+
+        self.radio_filtered_indices = self
+            .radio_all
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| {
+                if fav_only && !self.config.favorite_radios.contains(&st.url) {
+                    return false;
+                }
+                if let Some(g) = genre_filter {
+                    if st.genre != g {
+                        return false;
+                    }
+                }
+                st.matches_query(&terms)
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+
+    fn radio_favorites_count(&self) -> usize {
+        self.radio_all
+            .iter()
+            .filter(|s| self.config.favorite_radios.contains(&s.url))
+            .count()
+    }
+
+    fn toggle_radio_favorite(&mut self, idx: usize) {
+        let Some(st) = self.radio_all.get(idx) else {
+            return;
+        };
+        let url = st.url.clone();
+        if !self.config.favorite_radios.remove(&url) {
+            self.config.favorite_radios.insert(url);
+        }
+        self.mark_config_dirty();
+        if self.config.radio_favorites_only {
+            self.rebuild_radio_filtered_indices();
+        }
+    }
+
+    fn toggle_radio_favorites_only_mode(&mut self) {
+        self.config.radio_favorites_only = !self.config.radio_favorites_only;
+        self.rebuild_radio_filtered_indices();
+        self.mark_config_dirty();
+
+        if self.config.radio_favorites_only {
+            if self.radio_filtered_indices.is_empty() {
+                let msg = self.tr().radio_no_favs;
+                self.set_toast(msg);
+                return;
+            }
+            let cur_is_fav = self
+                .playing_radio_idx
+                .map(|i| self.radio_filtered_indices.contains(&i))
+                .unwrap_or(false);
+            if self.audio.is_live_stream()
+                && self.audio.state() == PlaybackState::Playing
+                && !cur_is_fav
+            {
+                let first = self.radio_filtered_indices[0];
+                self.play_radio_station(first);
+            } else if self.playing_radio_idx.is_some() {
+                self.scroll_to_playing_radio = true;
+            }
+        } else if self.playing_radio_idx.is_some() {
+            self.scroll_to_playing_radio = true;
+        }
+    }
+
+    fn play_radio_station(&mut self, idx: usize) {
+        let Some(station) = self.radio_all.get(idx).cloned() else {
+            return;
+        };
+        self.playing_idx = None;
+        self.playing_radio_idx = Some(idx);
+        self.inspected_radio_idx = Some(idx);
+        self.marquee_offset = 0.0;
+        self.seeking_preview = None;
+        self.scroll_to_playing_radio = true;
+        match self.audio.play_stream(&station) {
+            Ok(()) => {
+                self.set_toast(format!("{} {}", self.tr().radio_buffering, station.name));
+            }
+            Err(err) => self.set_toast(err),
+        }
+    }
+
+    fn next_radio_station(&mut self) {
+        let pool = if self.radio_filtered_indices.is_empty() {
+            if self.config.radio_favorites_only {
+                let msg = self.tr().radio_no_favs;
+                self.set_toast(msg);
+                return;
+            }
+            (0..self.radio_all.len()).collect::<Vec<_>>()
+        } else {
+            self.radio_filtered_indices.clone()
+        };
+        if pool.is_empty() {
+            return;
+        }
+        if self.config.shuffle && pool.len() > 1 {
+            self.shuffle_seed = self
+                .shuffle_seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pick = (self.shuffle_seed >> 33) as usize % pool.len();
+            let mut next = pool[pick];
+            if Some(next) == self.playing_radio_idx {
+                next = pool[(pick + 1) % pool.len()];
+            }
+            self.play_radio_station(next);
+            return;
+        }
+        let cur_pos = self
+            .playing_radio_idx
+            .and_then(|c| pool.iter().position(|&i| i == c));
+        let next = match cur_pos {
+            Some(pos) if pos + 1 < pool.len() => pool[pos + 1],
+            _ => pool[0],
+        };
+        self.play_radio_station(next);
+    }
+
+    fn prev_radio_station(&mut self) {
+        let pool = if self.radio_filtered_indices.is_empty() {
+            if self.config.radio_favorites_only {
+                let msg = self.tr().radio_no_favs;
+                self.set_toast(msg);
+                return;
+            }
+            (0..self.radio_all.len()).collect::<Vec<_>>()
+        } else {
+            self.radio_filtered_indices.clone()
+        };
+        if pool.is_empty() {
+            return;
+        }
+        let cur_pos = self
+            .playing_radio_idx
+            .and_then(|c| pool.iter().position(|&i| i == c));
+        let prev = match cur_pos {
+            Some(0) | None => pool[pool.len() - 1],
+            Some(pos) => pool[pos - 1],
+        };
+        self.play_radio_station(prev);
+    }
+
+    fn start_radio_sync(&mut self) {
+        if self.radio_syncing {
+            return;
+        }
+        self.radio_syncing = true;
+        let msg = self.tr().radio_updating;
+        self.set_toast(msg);
+        let (tx, rx) = mpsc::channel();
+        self.radio_sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_recommended_directory());
+        });
+    }
+
+    fn start_radio_import(&mut self) {
+        if self.radio_importing {
+            return;
+        }
+        let url = self.add_radio_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let custom_name = self.add_radio_name.trim().to_string();
+        self.radio_importing = true;
+        let (tx, rx) = mpsc::channel();
+        self.radio_import_rx = Some(rx);
+        std::thread::spawn(move || {
+            let name_opt = if custom_name.is_empty() {
+                None
+            } else {
+                Some(custom_name.as_str())
+            };
+            let _ = tx.send(import_stations_from_url(&url, name_opt));
+        });
+    }
+
+    fn remove_custom_radio(&mut self, url: &str) {
+        self.config.custom_radios.retain(|s| s.url != url);
+        self.config.favorite_radios.remove(url);
+        self.mark_config_dirty();
+        self.rebuild_radio_list();
+    }
+
+    fn poll_radio_tasks(&mut self) {
+        if let Some(rx) = &self.radio_sync_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.radio_syncing = false;
+                self.radio_sync_rx = None;
+                match res {
+                    Ok(stations) => {
+                        let count = stations.len();
+                        self.radio_directory = stations;
+                        self.rebuild_radio_list();
+                        let s = self.tr();
+                        self.set_toast(format!(
+                            "{} {count} {}",
+                            s.radio_updated_prefix, s.radio_stations_word
+                        ));
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+            }
+        }
+        if let Some(rx) = &self.radio_import_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.radio_importing = false;
+                self.radio_import_rx = None;
+                match res {
+                    Ok(new_stations) => {
+                        let added_count = new_stations.len();
+                        let first_url = new_stations.first().map(|s| s.url.clone());
+                        for st in new_stations {
+                            if !self.config.custom_radios.iter().any(|c| c.url == st.url) {
+                                self.config.custom_radios.push(st);
+                            }
+                        }
+                        self.add_radio_url.clear();
+                        self.add_radio_name.clear();
+                        self.show_add_radio_bar = false;
+                        self.mark_config_dirty();
+                        self.rebuild_radio_list();
+                        if let Some(u) = first_url {
+                            if let Some(idx) = self.radio_all.iter().position(|s| s.url == u) {
+                                self.inspected_radio_idx = Some(idx);
+                                if added_count == 1 {
+                                    self.play_radio_station(idx);
+                                }
+                            }
+                        }
+                        self.set_toast(format!(
+                            "+{added_count} {}",
+                            self.tr().radio_stations_word
+                        ));
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+            }
+        }
+    }
+
+    fn is_radio_active(&self) -> bool {
+        self.audio.is_live_stream()
+            || (self.playlist_mode == PlaylistViewMode::Radio
+                && self.audio.state() == PlaybackState::Stopped)
     }
 
     fn inspect_track(&mut self, idx: usize, ctx: &egui::Context) {
@@ -504,6 +914,7 @@ impl NanoAmpApp {
         self.inspect_track(idx, ctx);
         match self.audio.play_file(&path) {
             Ok(()) => {
+                self.playing_radio_idx = None;
                 self.playing_idx = Some(idx);
                 self.marquee_offset = 0.0;
                 self.seeking_preview = None;
@@ -562,7 +973,11 @@ impl NanoAmpApp {
         match current_pos {
             Some(pos) if pos + 1 < pool.len() => self.play_track(pool[pos + 1], ctx),
             Some(_) => {
-                if !automatic || self.config.repeat == RepeatMode::All {
+                // In Favorites-only mode (or Repeat All, or manual Next), wrap smoothly to start of pool!
+                if !automatic
+                    || self.config.repeat == RepeatMode::All
+                    || self.config.favorites_only
+                {
                     self.play_track(pool[0], ctx);
                 } else {
                     self.audio.stop();
@@ -611,7 +1026,23 @@ impl NanoAmpApp {
             PlaybackState::Playing => self.audio.pause(),
             PlaybackState::Paused => self.audio.resume(),
             PlaybackState::Stopped => {
-                if self.config.favorites_only {
+                if self.playlist_mode == PlaylistViewMode::Radio {
+                    if let Some(idx) = self
+                        .playing_radio_idx
+                        .or(self.inspected_radio_idx)
+                        .filter(|i| {
+                            !self.config.radio_favorites_only
+                                || self.radio_filtered_indices.contains(i)
+                        })
+                    {
+                        self.play_radio_station(idx);
+                    } else if let Some(&first) = self.radio_filtered_indices.first() {
+                        self.play_radio_station(first);
+                    } else if self.config.radio_favorites_only {
+                        let msg = self.tr().radio_no_favs;
+                        self.set_toast(msg);
+                    }
+                } else if self.config.favorites_only {
                     if let Some(idx) = self
                         .playing_idx
                         .or(self.inspected_idx)
@@ -831,10 +1262,18 @@ impl NanoAmpApp {
             self.toggle_play_pause(ctx);
         }
         if prev {
-            self.prev_track(ctx);
+            if self.is_radio_active() {
+                self.prev_radio_station();
+            } else {
+                self.prev_track(ctx);
+            }
         }
         if next {
-            self.next_track(ctx, false);
+            if self.is_radio_active() {
+                self.next_radio_station();
+            } else {
+                self.next_track(ctx, false);
+            }
         }
         if stop {
             self.audio.stop();
@@ -874,7 +1313,11 @@ impl NanoAmpApp {
             self.mark_config_dirty();
         }
         if toggle_fav_key {
-            if let Some(idx) = self.playing_idx.or(self.inspected_idx) {
+            if self.is_radio_active() {
+                if let Some(idx) = self.playing_radio_idx.or(self.inspected_radio_idx) {
+                    self.toggle_radio_favorite(idx);
+                }
+            } else if let Some(idx) = self.playing_idx.or(self.inspected_idx) {
                 self.toggle_favorite(idx);
             }
         }
@@ -963,7 +1406,11 @@ impl NanoAmpApp {
                     .on_hover_text(s.tip_prev)
                     .clicked()
                 {
-                    self.prev_track(ctx);
+                    if self.is_radio_active() {
+                        self.prev_radio_station();
+                    } else {
+                        self.prev_track(ctx);
+                    }
                 }
                 if bevel_button(ui, "▶", 26.0, state == PlaybackState::Playing, pal)
                     .on_hover_text(s.tip_play)
@@ -972,11 +1419,7 @@ impl NanoAmpApp {
                     if state == PlaybackState::Paused {
                         self.audio.resume();
                     } else if state == PlaybackState::Stopped {
-                        if let Some(idx) = self.playing_idx.or(self.inspected_idx) {
-                            self.play_track(idx, ctx);
-                        } else if let Some(&first) = self.filtered_indices.first() {
-                            self.play_track(first, ctx);
-                        }
+                        self.toggle_play_pause(ctx);
                     }
                 }
                 if bevel_button(ui, "⏸", 26.0, state == PlaybackState::Paused, pal)
@@ -995,14 +1438,29 @@ impl NanoAmpApp {
                     .on_hover_text(s.tip_next)
                     .clicked()
                 {
-                    self.next_track(ctx, false);
+                    if self.is_radio_active() {
+                        self.next_radio_station();
+                    } else {
+                        self.next_track(ctx, false);
+                    }
                 }
 
                 let title_w = (ui.available_width() - 134.0).max(60.0);
-                let title_txt = active_track
-                    .as_ref()
-                    .map(|t| t.display_label())
-                    .unwrap_or_else(|| "NanoAmp".to_string());
+                let live_info = self.audio.live_info();
+                let title_txt = if let Some(info) = &live_info {
+                    if info.buffering {
+                        format!("{} {}", s.radio_buffering, info.station_name)
+                    } else if let Some(np) = &info.now_playing {
+                        format!("LIVE: {} — {}", info.station_name, np)
+                    } else {
+                        format!("LIVE: {}", info.station_name)
+                    }
+                } else {
+                    active_track
+                        .as_ref()
+                        .map(|t| t.display_label())
+                        .unwrap_or_else(|| "NanoAmp".to_string())
+                };
                 let mq = draw_marquee_lcd(ui, &title_txt, self.marquee_offset, title_w, pal);
                 if mq.drag_started() {
                     self.dragger.begin(ctx);
@@ -1125,6 +1583,30 @@ impl NanoAmpApp {
                     self.apply_always_on_top(ctx);
                     self.mark_config_dirty();
                 }
+                if led_toggle_pill(
+                    ui,
+                    "RAD",
+                    self.playlist_mode == PlaylistViewMode::Radio && self.config.show_playlist,
+                    pal.lcd_cyan,
+                    pal,
+                )
+                .on_hover_text(s.radio_title)
+                .clicked()
+                {
+                    if self.playlist_mode == PlaylistViewMode::Radio && self.config.show_playlist {
+                        self.playlist_mode = PlaylistViewMode::Files;
+                    } else {
+                        self.playlist_mode = PlaylistViewMode::Radio;
+                        if !self.config.show_playlist {
+                            self.config.show_playlist = true;
+                            self.sync_window_height(ctx);
+                            self.mark_config_dirty();
+                        }
+                        if self.playing_radio_idx.is_some() {
+                            self.scroll_to_playing_radio = true;
+                        }
+                    }
+                }
                 if led_toggle_pill(ui, "PL", self.config.show_playlist, pal.lcd_green, pal)
                     .on_hover_text(s.tip_pl)
                     .clicked()
@@ -1181,11 +1663,16 @@ impl NanoAmpApp {
 
             ui.add_space(6.0);
 
-            let active_track = self
-                .playing_idx
-                .or(self.inspected_idx)
-                .and_then(|i| self.tracks.get(i))
-                .cloned();
+            let is_live_stream = self.audio.is_live_stream();
+            let live_info = self.audio.live_info();
+            let active_track = if is_live_stream {
+                None
+            } else {
+                self.playing_idx
+                    .or(self.inspected_idx)
+                    .and_then(|i| self.tracks.get(i))
+                    .cloned()
+            };
             let pos = self.audio.position();
             let duration = active_track
                 .as_ref()
@@ -1258,7 +1745,21 @@ impl NanoAmpApp {
                 ui.vertical(|ui| {
                     ui.set_width(middle_w);
 
-                    let marquee_text = if let Some(t) = &active_track {
+                    let marquee_text = if let Some(info) = &live_info {
+                        if info.buffering {
+                            format!("{}   ***   {}", s.radio_buffering, info.station_name)
+                        } else {
+                            let mut parts = vec![info.station_name.clone()];
+                            if let Some(np) = &info.now_playing {
+                                parts.insert(0, np.clone());
+                            }
+                            if let Some(g) = &info.genre {
+                                parts.push(g.clone());
+                            }
+                            parts.push("LIVE RADIO".to_string());
+                            parts.join("   ***   ")
+                        }
+                    } else if let Some(t) = &active_track {
                         let mut parts = vec![format!(
                             "{} [{}]",
                             t.display_label(),
@@ -1286,7 +1787,10 @@ impl NanoAmpApp {
                     if draw_marquee_lcd(ui, &marquee_text, self.marquee_offset, middle_w, pal)
                         .clicked()
                     {
-                        if let Some(idx) = self.playing_idx {
+                        if is_live_stream {
+                            self.playlist_mode = PlaylistViewMode::Radio;
+                            self.scroll_to_playing_radio = true;
+                        } else if let Some(idx) = self.playing_idx {
                             self.inspect_track(idx, ctx);
                             self.scroll_to_playing = true;
                         }
@@ -1295,28 +1799,52 @@ impl NanoAmpApp {
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        let kbps = active_track.as_ref().map(|t| t.bitrate_kbps).unwrap_or(0);
-                        let khz = active_track
-                            .as_ref()
-                            .map(|t| t.sample_rate_hz / 1000)
-                            .unwrap_or(0);
-                        let ch_lbl = match active_track.as_ref().map(|t| t.channels).unwrap_or(2) {
-                            1 => "MONO",
-                            _ => "STEREO",
-                        };
-                        lcd_badge(ui, &format!("{kbps:>3}"), "kbps", pal.lcd_green, pal);
-                        lcd_badge(ui, &format!("{khz:>2}"), "kHz", pal.lcd_green, pal);
-                        lcd_pill(ui, ch_lbl, pal.lcd_green, pal);
-
-                        if let Some(t) = &active_track {
-                            lcd_pill(ui, &t.format_badge, pal.lcd_cyan, pal);
-                            if let Some(provider) = &t.ai_provider {
-                                let short = if provider.to_ascii_lowercase().contains("suno") {
-                                    "SUNO"
-                                } else {
-                                    provider.as_str()
+                        if let Some(info) = &live_info {
+                            let kbps = info.bitrate_kbps;
+                            let khz = info.sample_rate_hz / 1000;
+                            let ch_lbl = if info.channels == 1 { "MONO" } else { "STEREO" };
+                            lcd_badge(ui, &format!("{kbps:>3}"), "kbps", pal.lcd_green, pal);
+                            lcd_badge(ui, &format!("{khz:>2}"), "kHz", pal.lcd_green, pal);
+                            lcd_pill(ui, ch_lbl, pal.lcd_green, pal);
+                            let live_col = if info.buffering {
+                                pal.lcd_amber
+                            } else {
+                                pal.lcd_red
+                            };
+                            lcd_pill(
+                                ui,
+                                if info.buffering { "BUFF" } else { "LIVE" },
+                                live_col,
+                                pal,
+                            );
+                            if !info.codec_badge.is_empty() && info.codec_badge != "LIVE" {
+                                lcd_pill(ui, &info.codec_badge, pal.lcd_cyan, pal);
+                            }
+                        } else {
+                            let kbps = active_track.as_ref().map(|t| t.bitrate_kbps).unwrap_or(0);
+                            let khz = active_track
+                                .as_ref()
+                                .map(|t| t.sample_rate_hz / 1000)
+                                .unwrap_or(0);
+                            let ch_lbl =
+                                match active_track.as_ref().map(|t| t.channels).unwrap_or(2) {
+                                    1 => "MONO",
+                                    _ => "STEREO",
                                 };
-                                lcd_pill(ui, short, pal.lcd_amber, pal);
+                            lcd_badge(ui, &format!("{kbps:>3}"), "kbps", pal.lcd_green, pal);
+                            lcd_badge(ui, &format!("{khz:>2}"), "kHz", pal.lcd_green, pal);
+                            lcd_pill(ui, ch_lbl, pal.lcd_green, pal);
+
+                            if let Some(t) = &active_track {
+                                lcd_pill(ui, &t.format_badge, pal.lcd_cyan, pal);
+                                if let Some(provider) = &t.ai_provider {
+                                    let short = if provider.to_ascii_lowercase().contains("suno") {
+                                        "SUNO"
+                                    } else {
+                                        provider.as_str()
+                                    };
+                                    lcd_pill(ui, short, pal.lcd_amber, pal);
+                                }
                             }
                         }
                     });
@@ -1382,7 +1910,32 @@ impl NanoAmpApp {
                 ui.add_space(4.0);
 
                 let _ = lcd_box(ui, Vec2::new(84.0, 84.0), pal, |ui| {
-                    if let Some(tex) = &self.cover_texture {
+                    if is_live_stream {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(78.0, 78.0), Sense::click());
+                        let p = ui.painter();
+                        let c = rect.center() + Vec2::new(0.0, -4.0);
+                        let wave_col = if self.audio.is_buffering() {
+                            pal.lcd_amber
+                        } else {
+                            pal.lcd_cyan
+                        };
+                        p.circle_stroke(c, 25.0, Stroke::new(1.3_f32, wave_col.gamma_multiply(0.45)));
+                        p.circle_stroke(c, 16.0, Stroke::new(1.5_f32, wave_col.gamma_multiply(0.75)));
+                        p.circle_filled(c, 5.5, pal.lcd_red);
+                        p.text(
+                            Pos2::new(rect.center().x, rect.bottom() - 10.0),
+                            egui::Align2::CENTER_CENTER,
+                            "ON AIR",
+                            FontId::monospace(9.5),
+                            pal.lcd_amber,
+                        );
+                        if resp.on_hover_text(s.tip_cover).clicked() {
+                            self.config.show_prompt = !self.config.show_prompt;
+                            self.sync_window_height(ctx);
+                            self.mark_config_dirty();
+                        }
+                    } else if let Some(tex) = &self.cover_texture {
                         let img = egui::Image::new(tex)
                             .fit_to_exact_size(Vec2::new(78.0, 78.0))
                             .sense(Sense::click());
@@ -1424,20 +1977,25 @@ impl NanoAmpApp {
 
             ui.add_space(6.0);
 
-            // 3. Full-width Seek Bar
-            let total_secs = duration.as_secs_f32().max(0.0);
-            let cur_secs = self
-                .seeking_preview
-                .unwrap_or_else(|| pos.as_secs_f32().min(total_secs));
-            if let Some((preview_secs, committed)) = winamp_seek_bar(ui, cur_secs, total_secs, pal)
-            {
-                if committed {
-                    self.seeking_preview = None;
-                    if let Err(e) = self.audio.seek(Duration::from_secs_f32(preview_secs)) {
-                        self.set_toast(e);
+            // 3. Full-width Seek Bar (or Live Stream indicator)
+            if is_live_stream {
+                draw_live_stream_bar(ui, self.audio.is_buffering(), self.marquee_offset, pal);
+            } else {
+                let total_secs = duration.as_secs_f32().max(0.0);
+                let cur_secs = self
+                    .seeking_preview
+                    .unwrap_or_else(|| pos.as_secs_f32().min(total_secs));
+                if let Some((preview_secs, committed)) =
+                    winamp_seek_bar(ui, cur_secs, total_secs, pal)
+                {
+                    if committed {
+                        self.seeking_preview = None;
+                        if let Err(e) = self.audio.seek(Duration::from_secs_f32(preview_secs)) {
+                            self.set_toast(e);
+                        }
+                    } else {
+                        self.seeking_preview = Some(preview_secs);
                     }
-                } else {
-                    self.seeking_preview = Some(preview_secs);
                 }
             }
 
@@ -1449,16 +2007,40 @@ impl NanoAmpApp {
                     .on_hover_text(s.tip_prev)
                     .clicked()
                 {
-                    self.prev_track(ctx);
+                    if self.is_radio_active() {
+                        self.prev_radio_station();
+                    } else {
+                        self.prev_track(ctx);
+                    }
                 }
                 if bevel_button(ui, "▶", 36.0, state == PlaybackState::Playing, pal)
                     .on_hover_text(s.tip_play)
                     .clicked()
                 {
                     match state {
-                        PlaybackState::Paused => self.audio.resume(),
+                        PlaybackState::Paused => {
+                            if !is_live_stream
+                                && self.config.favorites_only
+                                && !self
+                                    .playing_idx
+                                    .map(|i| self.filtered_indices.contains(&i))
+                                    .unwrap_or(false)
+                            {
+                                if let Some(&first) = self.filtered_indices.first() {
+                                    self.play_track(first, ctx);
+                                }
+                            } else {
+                                self.audio.resume();
+                            }
+                        }
                         PlaybackState::Playing => {
-                            let _ = self.audio.seek(Duration::ZERO);
+                            if is_live_stream {
+                                if let Some(ridx) = self.playing_radio_idx {
+                                    self.play_radio_station(ridx);
+                                }
+                            } else {
+                                let _ = self.audio.seek(Duration::ZERO);
+                            }
                         }
                         PlaybackState::Stopped => {
                             self.toggle_play_pause(ctx);
@@ -1485,7 +2067,11 @@ impl NanoAmpApp {
                     .on_hover_text(s.tip_next)
                     .clicked()
                 {
-                    self.next_track(ctx, false);
+                    if self.is_radio_active() {
+                        self.next_radio_station();
+                    } else {
+                        self.next_track(ctx, false);
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -1539,20 +2125,36 @@ impl NanoAmpApp {
                     self.switch_output_device(dev_opt, ctx);
                 }
 
-                let fav_count = self.favorites_in_playlist_count();
-                let cur_idx = self.playing_idx.or(self.inspected_idx);
-                let cur_is_fav = cur_idx
-                    .and_then(|i| self.tracks.get(i))
-                    .map(|t| self.config.favorites.contains(&t.path))
-                    .unwrap_or(false);
+                let radio_mode_controls = self.playlist_mode == PlaylistViewMode::Radio;
+                let fav_count = if radio_mode_controls {
+                    self.radio_favorites_count()
+                } else {
+                    self.favorites_in_playlist_count()
+                };
+                let cur_idx = if radio_mode_controls || is_live_stream {
+                    self.playing_radio_idx.or(self.inspected_radio_idx)
+                } else {
+                    self.playing_idx.or(self.inspected_idx)
+                };
+                let cur_is_fav = if radio_mode_controls || is_live_stream {
+                    cur_idx
+                        .and_then(|i| self.radio_all.get(i))
+                        .map(|st| self.config.favorite_radios.contains(&st.url))
+                        .unwrap_or(false)
+                } else {
+                    cur_idx
+                        .and_then(|i| self.tracks.get(i))
+                        .map(|t| self.config.favorites.contains(&t.path))
+                        .unwrap_or(false)
+                };
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (rep_lbl, rep_active) = match self.config.repeat {
-                        RepeatMode::Off => ("REP: OFF", false),
-                        RepeatMode::All => ("REP: ALL", true),
-                        RepeatMode::One => ("REP: 1", true),
+                    let (rep_lbl, rep_active, rep_col) = match self.config.repeat {
+                        RepeatMode::Off => ("REP: OFF", false, pal.lcd_green),
+                        RepeatMode::All => ("REP: ALL", true, pal.lcd_green),
+                        RepeatMode::One => ("REP: 1", true, pal.lcd_amber),
                     };
-                    if led_toggle_pill(ui, rep_lbl, rep_active, pal.lcd_green, pal)
+                    if led_toggle_pill(ui, rep_lbl, rep_active, rep_col, pal)
                         .on_hover_text(s.tip_repeat)
                         .clicked()
                     {
@@ -1571,22 +2173,35 @@ impl NanoAmpApp {
                         self.mark_config_dirty();
                     }
 
-                    // Favorites-only mode button right next to SHUFFLE!
+                    // Favorites-only mode button right next to SHUFFLE (works for both Files and Radio!)
                     let fav_pill_lbl = format!("{} ({fav_count})", s.fav_label);
-                    if star_toggle_pill(ui, &fav_pill_lbl, self.config.favorites_only, pal)
+                    let fav_only_active = if radio_mode_controls {
+                        self.config.radio_favorites_only
+                    } else {
+                        self.config.favorites_only
+                    };
+                    if star_toggle_pill(ui, &fav_pill_lbl, fav_only_active, pal)
                         .on_hover_text(s.tip_fav_only)
                         .clicked()
                     {
-                        self.toggle_favorites_only_mode(ctx);
+                        if radio_mode_controls {
+                            self.toggle_radio_favorites_only_mode();
+                        } else {
+                            self.toggle_favorites_only_mode(ctx);
+                        }
                     }
 
-                    // Quick star button to favorite/unfavorite the current track directly from the deck
+                    // Quick star button to favorite/unfavorite the current track or radio directly from the deck
                     if let Some(idx) = cur_idx {
                         if star_icon_button(ui, cur_is_fav, pal)
                             .on_hover_text(s.tip_fav_star)
                             .clicked()
                         {
-                            self.toggle_favorite(idx);
+                            if radio_mode_controls || is_live_stream {
+                                self.toggle_radio_favorite(idx);
+                            } else {
+                                self.toggle_favorite(idx);
+                            }
                         }
                     }
                 });
@@ -1854,6 +2469,18 @@ impl NanoAmpApp {
 
     fn draw_prompt_inspector_panel(&mut self, ui: &mut Ui, pal: ThemePalette) {
         let s = self.tr();
+        if self.is_radio_active() {
+            if let Some(st) = self
+                .playing_radio_idx
+                .or(self.inspected_radio_idx)
+                .and_then(|i| self.radio_all.get(i))
+                .cloned()
+            {
+                let live_info = self.audio.live_info();
+                self.draw_radio_info_panel(ui, &st, live_info.as_ref(), pal);
+                return;
+            }
+        }
         winamp_module_frame(ui, pal, |ui| {
             let source_url = self
                 .inspected_details
@@ -2014,7 +2641,114 @@ impl NanoAmpApp {
         });
     }
 
+    fn draw_radio_info_panel(
+        &mut self,
+        ui: &mut Ui,
+        station: &RadioStation,
+        live_info: Option<&LiveStreamInfo>,
+        pal: ThemePalette,
+    ) {
+        let s = self.tr();
+        let homepage = live_info
+            .and_then(|i| i.homepage.clone())
+            .or_else(|| station.homepage.clone());
+        winamp_module_frame(ui, pal, |ui| {
+            draw_winamp_titlebar(ui, s.radio_title, false, pal, |ui| {
+                if bevel_button(ui, "Directory ↗", 82.0, false, pal)
+                    .on_hover_text(RECOMMENDED_REPO_URL)
+                    .clicked()
+                {
+                    let _ = open::that(RECOMMENDED_REPO_URL);
+                }
+                if let Some(hp) = &homepage {
+                    if bevel_button(ui, "Site ↗", 54.0, false, pal)
+                        .on_hover_text(format!("{} {hp}", s.open_in_browser))
+                        .clicked()
+                    {
+                        let _ = open::that(hp);
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            Frame::new()
+                .fill(pal.lcd_bg)
+                .stroke(Stroke::new(1.0_f32, pal.bevel_dark))
+                .inner_margin(Margin::same(8))
+                .corner_radius(CornerRadius::same(2))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(&station.name)
+                                    .color(pal.lcd_green)
+                                    .font(FontId::monospace(13.0))
+                                    .strong(),
+                            );
+                            if let Some(info) = live_info {
+                                if info.buffering {
+                                    ui.label(
+                                        RichText::new(s.radio_buffering)
+                                            .color(pal.lcd_amber)
+                                            .font(FontId::monospace(11.0)),
+                                    );
+                                } else if let Some(np) = &info.now_playing {
+                                    ui.label(
+                                        RichText::new(format!("♫  {np}"))
+                                            .color(pal.lcd_amber)
+                                            .font(FontId::proportional(12.5))
+                                            .strong(),
+                                    );
+                                }
+                            }
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                chip_badge(ui, &station.genre, pal.lcd_cyan);
+                                if let Some(info) = live_info {
+                                    if !info.codec_badge.is_empty() {
+                                        chip_badge(ui, &info.codec_badge, pal.lcd_green);
+                                    }
+                                    if info.bitrate_kbps > 0 {
+                                        chip_badge(
+                                            ui,
+                                            &format!("{} kbps", info.bitrate_kbps),
+                                            pal.lcd_green,
+                                        );
+                                    }
+                                    if info.sample_rate_hz > 0 {
+                                        chip_badge(
+                                            ui,
+                                            &format!("{} Hz", info.sample_rate_hz),
+                                            pal.lcd_amber,
+                                        );
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&station.url)
+                                    .color(pal.text_muted)
+                                    .font(FontId::monospace(10.0)),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if bevel_button(ui, "COPY URL", 74.0, false, pal).clicked() {
+                                ui.ctx().copy_text(station.url.clone());
+                                self.set_toast(s.toast_copied);
+                            }
+                        });
+                    });
+                });
+        });
+    }
+
     fn draw_playlist_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
+        if self.playlist_mode == PlaylistViewMode::Radio {
+            self.draw_radio_panel(ui, pal);
+            return;
+        }
         let s = self.tr();
         winamp_module_frame(ui, pal, |ui| {
             let total_duration: Duration = self
@@ -2063,6 +2797,13 @@ impl NanoAmpApp {
                     {
                         self.scroll_to_playing = true;
                     }
+                    if led_toggle_pill(ui, s.tab_radio, false, pal.lcd_cyan, pal).clicked() {
+                        self.playlist_mode = PlaylistViewMode::Radio;
+                        if self.playing_radio_idx.is_some() {
+                            self.scroll_to_playing_radio = true;
+                        }
+                    }
+                    let _ = led_toggle_pill(ui, s.tab_files, true, pal.lcd_green, pal);
                 },
             );
 
@@ -2354,6 +3095,385 @@ impl NanoAmpApp {
         });
     }
 
+    fn draw_radio_panel(&mut self, ui: &mut Ui, pal: ThemePalette) {
+        let s = self.tr();
+        winamp_module_frame(ui, pal, |ui| {
+            draw_winamp_titlebar(
+                ui,
+                &format!(
+                    "{}  [{} / {} {}]",
+                    s.radio_title,
+                    self.radio_filtered_indices.len(),
+                    self.radio_all.len(),
+                    s.radio_stations_word
+                ),
+                false,
+                pal,
+                |ui| {
+                    let sync_lbl = if self.radio_syncing {
+                        "..."
+                    } else {
+                        s.radio_btn_update
+                    };
+                    if bevel_button(ui, sync_lbl, 76.0, self.radio_syncing, pal)
+                        .on_hover_text(s.radio_tip_update)
+                        .clicked()
+                    {
+                        self.start_radio_sync();
+                    }
+                    if bevel_button(ui, s.radio_btn_add, 50.0, self.show_add_radio_bar, pal)
+                        .on_hover_text(s.radio_add_hint)
+                        .clicked()
+                    {
+                        self.show_add_radio_bar = !self.show_add_radio_bar;
+                    }
+                    if self.playing_radio_idx.is_some()
+                        && bevel_button(ui, "◎", 24.0, false, pal)
+                            .on_hover_text("Center active radio")
+                            .clicked()
+                    {
+                        self.scroll_to_playing_radio = true;
+                    }
+                    let _ = led_toggle_pill(ui, s.tab_radio, true, pal.lcd_cyan, pal);
+                    if led_toggle_pill(ui, s.tab_files, false, pal.lcd_green, pal).clicked() {
+                        self.playlist_mode = PlaylistViewMode::Files;
+                        if self.playing_idx.is_some() {
+                            self.scroll_to_playing = true;
+                        }
+                    }
+                },
+            );
+
+            ui.add_space(5.0);
+
+            // Search + Genre filter row
+            let mut play_first_filtered = false;
+            let mut genre_changed = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(s.search_label)
+                        .font(FontId::monospace(10.5))
+                        .color(pal.lcd_cyan),
+                );
+                let filter_w = (ui.available_width() - 225.0).max(110.0);
+                let resp = ui.add_sized(
+                    [filter_w, 22.0],
+                    egui::TextEdit::singleline(&mut self.radio_filter_query)
+                        .hint_text(s.radio_search_hint)
+                        .font(FontId::monospace(11.5))
+                        .text_color(pal.lcd_green),
+                );
+                if self.focus_search_next {
+                    resp.request_focus();
+                    self.focus_search_next = false;
+                }
+                if resp.changed() {
+                    self.rebuild_radio_filtered_indices();
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    play_first_filtered = true;
+                }
+                if !self.radio_filter_query.is_empty()
+                    && bevel_button(ui, "×", 22.0, false, pal).clicked()
+                {
+                    self.radio_filter_query.clear();
+                    self.rebuild_radio_filtered_indices();
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let selected_lbl = self
+                        .radio_selected_genre
+                        .as_deref()
+                        .map(|g| truncate_label(g, 20))
+                        .unwrap_or_else(|| s.radio_all_genres.to_string());
+                    egui::ComboBox::from_id_salt("radio_genre_combo")
+                        .selected_text(
+                            RichText::new(selected_lbl)
+                                .font(FontId::monospace(10.0))
+                                .color(pal.lcd_amber),
+                        )
+                        .width(152.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.radio_selected_genre.is_none(),
+                                    s.radio_all_genres,
+                                )
+                                .clicked()
+                            {
+                                self.radio_selected_genre = None;
+                                genre_changed = true;
+                            }
+                            ui.separator();
+                            for g in &self.radio_genres {
+                                let is_sel = self.radio_selected_genre.as_deref() == Some(g.as_str());
+                                if ui.selectable_label(is_sel, g).clicked() {
+                                    self.radio_selected_genre = Some(g.clone());
+                                    genre_changed = true;
+                                }
+                            }
+                        });
+                    ui.label(
+                        RichText::new(s.radio_genre_label)
+                            .font(FontId::monospace(10.0))
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+            if genre_changed {
+                self.rebuild_radio_filtered_indices();
+            }
+            if play_first_filtered {
+                if let Some(&first_idx) = self.radio_filtered_indices.first() {
+                    self.play_radio_station(first_idx);
+                }
+            }
+
+            // Optional inline Add / Import URL bar
+            if self.show_add_radio_bar {
+                ui.add_space(4.0);
+                let mut trigger_import = false;
+                ui.horizontal(|ui| {
+                    let name_w = 130.0;
+                    ui.add_sized(
+                        [name_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.add_radio_name)
+                            .hint_text("Name (optional)")
+                            .font(FontId::monospace(10.5))
+                            .text_color(pal.text_main),
+                    );
+                    let url_w = (ui.available_width() - 84.0).max(140.0);
+                    let uresp = ui.add_sized(
+                        [url_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.add_radio_url)
+                            .hint_text(s.radio_add_hint)
+                            .font(FontId::monospace(10.5))
+                            .text_color(pal.lcd_cyan),
+                    );
+                    if uresp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        trigger_import = true;
+                    }
+                    let add_lbl = if self.radio_importing { "..." } else { "ADD" };
+                    if bevel_button(ui, add_lbl, 46.0, self.radio_importing, pal).clicked() {
+                        trigger_import = true;
+                    }
+                    if bevel_button(ui, "×", 22.0, false, pal).clicked() {
+                        self.show_add_radio_bar = false;
+                    }
+                });
+                if trigger_import {
+                    self.start_radio_import();
+                }
+            }
+
+            ui.add_space(5.0);
+
+            let available_h = (ui.available_height() - 16.0).max(70.0);
+            let mut clicked_inspect = None;
+            let mut double_clicked_play = None;
+            let mut toggled_favorite = None;
+            let mut removed_custom_url: Option<String> = None;
+
+            Frame::new()
+                .fill(pal.lcd_bg)
+                .stroke(Stroke::new(1.0_f32, pal.bevel_dark))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let row_h = 21.0;
+                    let total_rows = self.radio_filtered_indices.len();
+
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt("radio_playlist_scroll")
+                        .min_scrolled_height(available_h)
+                        .max_height(available_h)
+                        .auto_shrink([false, false]);
+
+                    if self.scroll_to_playing_radio {
+                        if let Some(playing_idx) = self.playing_radio_idx {
+                            if let Some(vis_row) = self
+                                .radio_filtered_indices
+                                .iter()
+                                .position(|&i| i == playing_idx)
+                            {
+                                let content_h = total_rows as f32 * row_h;
+                                let max_scroll = (content_h - available_h).max(0.0);
+                                let target_y = (vis_row as f32 * row_h
+                                    - (available_h - row_h) * 0.45)
+                                    .clamp(0.0, max_scroll);
+                                scroll = scroll.vertical_scroll_offset(target_y);
+                            }
+                        }
+                        self.scroll_to_playing_radio = false;
+                    }
+
+                    scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
+                        if total_rows == 0 {
+                            ui.centered_and_justified(|ui| {
+                                let msg = if self.config.radio_favorites_only {
+                                    s.radio_no_favs
+                                } else {
+                                    s.pl_no_match
+                                };
+                                ui.label(
+                                    RichText::new(msg)
+                                        .font(FontId::monospace(11.5))
+                                        .color(pal.lcd_green_dim),
+                                );
+                            });
+                            return;
+                        }
+
+                        for vis_row in row_range {
+                            let idx = self.radio_filtered_indices[vis_row];
+                            let st = &self.radio_all[idx];
+                            let is_playing =
+                                self.audio.is_live_stream() && self.playing_radio_idx == Some(idx);
+                            let is_inspected = self.inspected_radio_idx == Some(idx);
+                            let is_fav = self.config.favorite_radios.contains(&st.url);
+
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_h),
+                                Sense::click(),
+                            );
+
+                            let star_rect = Rect::from_min_max(
+                                Pos2::new(rect.left() + 2.0, rect.top()),
+                                Pos2::new(rect.left() + 20.0, rect.bottom()),
+                            );
+                            let del_rect = Rect::from_min_max(
+                                Pos2::new(rect.right() - 20.0, rect.top()),
+                                Pos2::new(rect.right() - 2.0, rect.bottom()),
+                            );
+                            let star_hovered = resp
+                                .hover_pos()
+                                .map(|p| star_rect.contains(p))
+                                .unwrap_or(false);
+                            let clicked_star = resp.clicked()
+                                && resp
+                                    .interact_pointer_pos()
+                                    .map(|p| star_rect.contains(p))
+                                    .unwrap_or(false);
+                            let clicked_del = st.custom
+                                && resp.clicked()
+                                && resp
+                                    .interact_pointer_pos()
+                                    .map(|p| del_rect.contains(p))
+                                    .unwrap_or(false);
+
+                            let bg = if is_playing {
+                                pal.pl_active_bg
+                            } else if is_inspected {
+                                pal.pl_selected_bg
+                            } else if resp.hovered() {
+                                Color32::from_rgb(12, 26, 36)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, 1.0, bg);
+                            }
+
+                            paint_star(
+                                ui.painter(),
+                                star_rect.center(),
+                                5.5,
+                                is_fav,
+                                if is_fav {
+                                    pal.lcd_amber
+                                } else if star_hovered {
+                                    pal.lcd_amber.gamma_multiply(0.75)
+                                } else {
+                                    pal.text_muted.gamma_multiply(0.45)
+                                },
+                            );
+
+                            let text_col = if is_playing {
+                                Color32::WHITE
+                            } else if is_inspected {
+                                Color32::from_rgb(165, 255, 200)
+                            } else {
+                                pal.lcd_green
+                            };
+
+                            let prefix = if is_playing { "▶ " } else { "" };
+                            let left_text = format!("{prefix}{:>3}. {}", vis_row + 1, st.name);
+                            let genre_short = truncate_label(&st.genre, 24);
+                            let badge_text = if st.custom {
+                                format!("[{genre_short}]")
+                            } else {
+                                format!("[{genre_short}]")
+                            };
+                            let right_reserved = 180.0;
+
+                            let text_left_x = rect.left() + 22.0;
+                            let clip_left = Rect::from_min_max(
+                                Pos2::new(text_left_x, rect.top()),
+                                Pos2::new(
+                                    (rect.right() - right_reserved).max(text_left_x + 40.0),
+                                    rect.bottom(),
+                                ),
+                            );
+                            ui.painter().with_clip_rect(clip_left).text(
+                                Pos2::new(text_left_x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                left_text,
+                                FontId::monospace(11.5),
+                                text_col,
+                            );
+
+                            let badge_right = if st.custom {
+                                rect.right() - 24.0
+                            } else {
+                                rect.right() - 6.0
+                            };
+                            ui.painter().text(
+                                Pos2::new(badge_right, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                badge_text,
+                                FontId::monospace(9.5),
+                                if st.custom { pal.lcd_amber } else { pal.lcd_cyan },
+                            );
+
+                            if st.custom {
+                                ui.painter().text(
+                                    del_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "×",
+                                    FontId::monospace(11.0),
+                                    pal.lcd_red,
+                                );
+                            }
+
+                            if clicked_del {
+                                removed_custom_url = Some(st.url.clone());
+                            } else if clicked_star {
+                                toggled_favorite = Some(idx);
+                            } else if resp.double_clicked() {
+                                double_clicked_play = Some(idx);
+                            } else if resp.clicked() {
+                                clicked_inspect = Some(idx);
+                            }
+
+                            if star_hovered {
+                                resp.on_hover_text(s.tip_fav_star);
+                            }
+                        }
+                    });
+                });
+
+            if let Some(url) = removed_custom_url {
+                self.remove_custom_radio(&url);
+            } else if let Some(idx) = toggled_favorite {
+                self.toggle_radio_favorite(idx);
+            } else if let Some(idx) = double_clicked_play {
+                self.play_radio_station(idx);
+            } else if let Some(idx) = clicked_inspect {
+                self.inspected_radio_idx = Some(idx);
+            }
+        });
+    }
+
     fn draw_status_footer(&self, ctx: &egui::Context, pal: ThemePalette) {
         let s = self.tr();
         egui::TopBottomPanel::bottom("nanoamp_status_footer")
@@ -2457,6 +3577,7 @@ impl eframe::App for NanoAmpApp {
         }
 
         self.poll_scanner(ctx);
+        self.poll_radio_tasks();
 
         // Poll async audio device list refresh (never blocks UI on flaky Bluetooth/USB drivers)
         if let Some(rx) = &self.devices_rx {
@@ -2584,7 +3705,13 @@ impl eframe::App for NanoAmpApp {
         }
 
         let bars_settling = self.spectrum.peaks.iter().any(|&p| p > 0.005);
-        if is_playing || self.scanning || bars_settling {
+        if is_playing
+            || self.scanning
+            || self.radio_syncing
+            || self.radio_importing
+            || self.audio.is_buffering()
+            || bars_settling
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -3392,6 +4519,47 @@ fn led_toggle_pill(
         if on { led_col } else { pal.text_muted },
     );
     resp
+}
+
+fn draw_live_stream_bar(ui: &mut Ui, buffering: bool, phase: f32, pal: ThemePalette) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
+    let p = ui.painter();
+
+    let groove = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.center().y - 4.0),
+        Pos2::new(rect.right(), rect.center().y + 4.0),
+    );
+    p.rect_filled(groove, 1.0, pal.lcd_bg);
+    paint_bevel(p, groove, false, pal);
+
+    let inner = groove.shrink(1.0);
+    if buffering {
+        // Animated Winamp buffering scanner pulse
+        let seg_w = (inner.width() * 0.22).max(36.0);
+        let travel = (inner.width() - seg_w).max(1.0);
+        let t = ((phase * 0.015).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let x0 = inner.left() + travel * t;
+        let pulse = Rect::from_min_max(
+            Pos2::new(x0, inner.top()),
+            Pos2::new(x0 + seg_w, inner.bottom()),
+        );
+        p.rect_filled(pulse, 0.0, pal.lcd_amber);
+    } else {
+        p.rect_filled(inner, 0.0, pal.lcd_cyan.gamma_multiply(0.45));
+    }
+
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if buffering {
+            "CONNECTING / BUFFERING..."
+        } else {
+            "● LIVE STREAM"
+        },
+        FontId::monospace(9.0),
+        if buffering { pal.lcd_amber } else { pal.lcd_green },
+    );
 }
 
 fn winamp_seek_bar(
