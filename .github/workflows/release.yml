@@ -30,9 +30,19 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: ".exe"
             archive: zip
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
           - name: macos-universal

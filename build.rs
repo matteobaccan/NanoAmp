@@ -81,10 +81,17 @@ fn find_windows_rc_exe() -> Option<PathBuf> {
             .collect();
         versions.sort();
         versions.reverse();
+        let arch_dirs: &[&str] = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            &["arm64", "x64"]
+        } else {
+            &["x64", "arm64"]
+        };
         for v in versions {
-            let cand = v.join("x64").join("rc.exe");
-            if cand.is_file() {
-                return Some(cand);
+            for arch in arch_dirs {
+                let cand = v.join(arch).join("rc.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }
