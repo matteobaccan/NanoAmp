@@ -14,6 +14,7 @@ mod radio;
 mod ui;
 mod win_drag;
 
+use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
 

@@ -257,7 +257,7 @@ impl NanoAmpApp {
     }
 
     fn sync_window_height(&mut self, ctx: &egui::Context) {
-        let current_w = ctx.screen_rect().width().max(760.0);
+        let current_w = ctx.content_rect().width().max(760.0);
         let target_h = self.calc_target_height();
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(current_w, target_h)));
         self.auto_fit_frames = 3;
@@ -1139,7 +1139,7 @@ impl NanoAmpApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -1150,10 +1150,10 @@ impl NanoAmpApp {
 
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering {
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 Order::Foreground,
-                egui::Id::new("drop_overlay"),
+                egui::Id::unique("drop_overlay"),
             ));
             painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(4, 18, 12, 200));
             painter.rect_stroke(
@@ -1173,7 +1173,7 @@ impl NanoAmpApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         let mut play_pause = false;
@@ -1422,7 +1422,7 @@ impl NanoAmpApp {
                         self.toggle_play_pause(ctx);
                     }
                 }
-                if bevel_button(ui, "⏸", 26.0, state == PlaybackState::Paused, pal)
+                if bevel_button(ui, "||", 26.0, state == PlaybackState::Paused, pal)
                     .on_hover_text(s.tip_pause)
                     .clicked()
                 {
@@ -1689,7 +1689,7 @@ impl NanoAmpApp {
                             ui.horizontal(|ui| {
                                 let (sym, sym_col) = match state {
                                     PlaybackState::Playing => ("▶", pal.lcd_green),
-                                    PlaybackState::Paused => ("⏸", pal.lcd_amber),
+                                    PlaybackState::Paused => ("||", pal.lcd_amber),
                                     PlaybackState::Stopped => ("■", pal.lcd_green_dim),
                                 };
                                 ui.label(RichText::new(sym).size(12.0).color(sym_col).strong());
@@ -2047,7 +2047,7 @@ impl NanoAmpApp {
                         }
                     }
                 }
-                if bevel_button(ui, "⏸", 34.0, state == PlaybackState::Paused, pal)
+                if bevel_button(ui, "||", 34.0, state == PlaybackState::Paused, pal)
                     .on_hover_text(s.tip_pause)
                     .clicked()
                 {
@@ -3474,18 +3474,27 @@ impl NanoAmpApp {
         });
     }
 
-    fn draw_status_footer(&self, ctx: &egui::Context, pal: ThemePalette) {
+    fn draw_status_footer(&self, ui: &mut Ui, pal: ThemePalette) {
         let s = self.tr();
-        egui::TopBottomPanel::bottom("nanoamp_status_footer")
-            .exact_height(22.0)
+        // Match effective 2-layer opacity (CentralPanel + module frame) so footer blends seamlessly
+        let op = self.config.opacity.clamp(0.0, 1.0);
+        let eff_a = ((1.0 - (1.0 - op) * (1.0 - op)) * 255.0).round() as u8;
+        let footer_bg = Color32::from_rgba_unmultiplied(
+            pal.chassis_bg.r(),
+            pal.chassis_bg.g(),
+            pal.chassis_bg.b(),
+            eff_a,
+        );
+        egui::Panel::bottom("nanoamp_status_footer")
+            .exact_size(22.0)
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(pal.chassis_bg)
+                    .fill(footer_bg)
                     .stroke(Stroke::new(1.0_f32, pal.outer_border))
                     .inner_margin(Margin::symmetric(8, 3)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let left_max = (ui.available_width() - 330.0).max(150.0);
                     ui.allocate_ui_with_layout(
@@ -3552,7 +3561,8 @@ impl eframe::App for NanoAmpApp {
         egui::Rgba::TRANSPARENT.to_array()
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         let pal = self.pal();
         if !self.applied_initial_window_level {
             self.applied_initial_window_level = true;
@@ -3614,7 +3624,7 @@ impl eframe::App for NanoAmpApp {
         }
 
         if !self.config.windowshade {
-            self.draw_status_footer(ctx, pal);
+            self.draw_status_footer(ui, pal);
         }
 
         let mut measured_content_h = 0.0_f32;
@@ -3625,7 +3635,7 @@ impl eframe::App for NanoAmpApp {
                     .stroke(Stroke::new(1.0_f32, pal.outer_border))
                     .inner_margin(Margin::same(3)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let inner = ui.vertical(|ui| {
                     if self.config.windowshade {
                         self.draw_windowshade_bar(ui, ctx, pal);
@@ -3659,7 +3669,7 @@ impl eframe::App for NanoAmpApp {
             self.auto_fit_frames -= 1;
             let footer_h = if self.config.windowshade { 0.0 } else { 22.0 };
             let exact_h = (measured_content_h + 8.0 + footer_h).ceil();
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             if (screen.height() - exact_h).abs() > 1.5 {
                 let w = screen.width().max(760.0);
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, exact_h)));
@@ -3671,29 +3681,25 @@ impl eframe::App for NanoAmpApp {
 
         // Optional built-in framebuffer screenshot mode (`--screenshot <out.png>`)
         if let Some(dest) = self.screenshot_out.clone() {
-            let captured = ctx.input(|i| {
-                i.raw.events.iter().find_map(|ev| match ev {
-                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
-                    _ => None,
-                })
-            });
-            if let Some(img) = captured {
-                let _ = image::save_buffer(
-                    &dest,
-                    img.as_raw(),
-                    img.width() as u32,
-                    img.height() as u32,
-                    image::ColorType::Rgba8,
-                );
-                self.screenshot_out = None;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if !self.screenshot_requested
+            if !self.screenshot_requested
                 && !self.scanning
                 && (!is_fixed_layout || self.auto_fit_frames == 0)
                 && self.started_at.elapsed() >= Duration::from_millis(500)
             {
                 self.screenshot_requested = true;
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+                self.screenshot_out = None;
+                let ctx_clone = ctx.clone();
+                ctx.request_screenshot(move |img| {
+                    let _ = image::save_buffer(
+                        &dest,
+                        img.as_raw(),
+                        img.width() as u32,
+                        img.height() as u32,
+                        image::ColorType::Rgba8,
+                    );
+                    ctx_clone.send_viewport_cmd(ViewportCommand::Close);
+                    ctx_clone.request_repaint();
+                });
             }
             ctx.request_repaint_after(Duration::from_millis(32));
         }
@@ -4248,10 +4254,10 @@ fn window_ctrl_button(ui: &mut Ui, symbol: &str, is_close: bool, pal: ThemePalet
 }
 
 fn handle_borderless_resize(ctx: &egui::Context) {
-    if ctx.is_using_pointer() {
+    if ctx.egui_is_using_pointer() {
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let edge = 5.0;
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
     let Some(pos) = pointer_pos else {
@@ -4284,10 +4290,10 @@ fn handle_borderless_resize(ctx: &egui::Context) {
 }
 
 fn paint_resize_grip(ctx: &egui::Context, pal: ThemePalette) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let p = ctx.layer_painter(egui::LayerId::new(
         Order::Foreground,
-        egui::Id::new("resize_grip"),
+        egui::Id::unique("resize_grip"),
     ));
 
     if pal.hardware_chrome {
