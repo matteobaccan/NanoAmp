@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="nanoamp">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NanoAmp — Lightweight Winamp-Style Audio &amp; Internet Radio Player in Rust</title>
+  <meta name="description" content="Single standalone mono-exe Winamp-style audio & Internet radio player in Rust. Zero external dependencies, 470+ curated radio stations, 10-band EQ, 10 languages, and Suno/Udio AI Prompt & C2PA inspector." />
+  <meta name="author" content="Matteo Baccan" />
+  <meta name="theme-color" content="#0b0f14" />
+  <link rel="canonical" href="https://matteobaccan.github.io/NanoAmp/" />
+
+  <!-- Open Graph / Social -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="NanoAmp — Winamp-Style Audio & Internet Radio Player in Rust" />
+  <meta property="og:description" content="Zero-dependency single mono-exe player with 470+ Internet radio stations, 10-band EQ, real-time FFT visualizer, 10 languages, and Suno/Udio AI Prompt & C2PA inspector." />
+  <meta property="og:url" content="https://matteobaccan.github.io/NanoAmp/" />
+  <meta property="og:image" content="https://matteobaccan.github.io/NanoAmp/assets/social-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="NanoAmp — Winamp-Style Audio & Internet Radio Player in Rust" />
+  <meta name="twitter:description" content="Lightweight cross-platform Rust audio player: single mono-exe, 470+ radio stations, 10-band EQ, AI Prompt & C2PA tag inspector." />
+  <meta name="twitter:image" content="https://matteobaccan.github.io/NanoAmp/assets/social-preview.png" />
+
+  <link rel="icon" type="image/png" href="assets/icon-64.png" />
+  <link rel="shortcut icon" href="assets/nanoamp.ico" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Sticky Winamp Hardware Header -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="NanoAmp Home">
+        <img src="assets/icon-64.png" alt="NanoAmp Logo" class="brand-icon" width="28" height="28" />
+        <span class="brand-name">NANOAMP</span>
+        <span class="led-pill led-green" id="version-badge">v0.1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#features" data-i18n="nav_features">Features</a>
+        <a href="#radio" data-i18n="nav_radio">Radio</a>
+        <a href="#ai" data-i18n="nav_ai">AI &amp; C2PA</a>
+        <a href="#shortcuts" data-i18n="nav_shortcuts">Shortcuts</a>
+        <a href="#download" data-i18n="nav_download">Download</a>
+      </nav>
+
+      <div class="topbar-controls">
+        <button type="button" class="ctrl-pill" id="skin-toggle" title="Switch NanoAmp / Classic Winamp skin">
+          <span class="dot"></span><span id="skin-label">NANO</span>
+        </button>
+        <button type="button" class="ctrl-pill" id="lang-toggle" title="Switch English / Italiano">
+          <span id="lang-label">EN</span>
+        </button>
+        <a class="btn-github-mini" href="https://github.com/matteobaccan/NanoAmp" target="_blank" rel="noopener noreferrer">
+          GitHub ↗
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Hardware Rack Unit -->
+    <section class="hero">
+      <div class="container">
+        <div class="metal-module hero-module">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+
+          <div class="module-titlebar">
+            <span class="titlebar-text">NANOAMP // CROSS-PLATFORM RUST AUDIO &amp; RADIO DECK</span>
+            <span class="titlebar-stripes" aria-hidden="true"></span>
+            <span class="titlebar-badges">
+              <span class="led-pill led-amber">RUST 1.100.1</span>
+              <span class="led-pill led-green">MIT</span>
+            </span>
+          </div>
+
+          <div class="hero-grid">
+            <div class="hero-copy">
+              <div class="badge-row">
+                <span class="chip chip-green" data-i18n="badge_mono">Single Mono-EXE (~7.8 MB)</span>
+                <span class="chip chip-cyan" data-i18n="badge_deps">Zero External Dependencies</span>
+                <span class="chip chip-amber" data-i18n="badge_cpu">No Dedicated GPU Needed</span>
+              </div>
+
+              <h1 data-i18n="hero_title">
+                Classic Winamp Spirit.<br />
+                <span class="accent-green">Pure Rust Speed.</span><br />
+                <span class="accent-amber">Live Radio &amp; AI Tags Built In.</span>
+              </h1>
+
+              <p class="hero-lead" data-i18n="hero_lead">
+                Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream
+                470+ curated Internet radio stations — complete with a lock-free 10-band Graphic EQ,
+                live spectrum analyzer, 10 languages, and Suno/Udio AI prompt &amp; C2PA provenance inspection.
+              </p>
+
+              <div class="cta-row">
+                <a class="btn btn-primary" id="download-btn" href="https://github.com/matteobaccan/NanoAmp/releases" target="_blank" rel="noopener noreferrer">
+                  <span data-i18n="cta_download">Download NanoAmp</span>
+                </a>
+                <a class="btn btn-secondary" href="https://github.com/matteobaccan/NanoAmp" target="_blank" rel="noopener noreferrer">
+                  <span data-i18n="cta_github">View on GitHub</span> ↗
+                </a>
+                <a class="btn btn-ghost" href="#download" data-i18n="cta_build">Build from Source</a>
+              </div>
+
+              <!-- Interactive Live LCD Visualizer Demo -->
+              <div class="lcd-demo" id="lcd-demo" title="Click to switch Spectrum / Oscilloscope">
+                <div class="lcd-demo-top">
+                  <span class="lcd-play-indicator">▶ 01:42</span>
+                  <div class="lcd-marquee-wrap">
+                    <div class="lcd-marquee-track">
+                      <span>NANOAMP v0.1.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
+                      <span aria-hidden="true">NANOAMP v0.1.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="lcd-demo-bottom">
+                  <canvas id="vis-canvas" width="380" height="54" aria-label="Interactive NanoAmp spectrum visualizer"></canvas>
+                  <div class="lcd-demo-meta">
+                    <span class="lcd-mini-pill">320 kbps</span>
+                    <span class="lcd-mini-pill">44 kHz</span>
+                    <span class="lcd-mini-pill cyan">STEREO</span>
+                    <span class="lcd-mini-pill amber" id="vis-mode-label">SPEC</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Interactive Screenshot Showcase -->
+            <div class="hero-visual">
+              <div class="shot-tabs" role="tablist" aria-label="NanoAmp UI previews">
+                <button type="button" class="shot-tab active" data-shot="theme" role="tab" aria-selected="true" data-i18n="shot_nano">NanoAmp Metal</button>
+                <button type="button" class="shot-tab" data-shot="classic" role="tab" aria-selected="false" data-i18n="shot_classic">NanoAmp Classic</button>
+                <button type="button" class="shot-tab" data-shot="shade" role="tab" aria-selected="false" data-i18n="shot_shade">Windowshade</button>
+              </div>
+              <div class="shot-frame">
+                <img
+                  id="preview-img"
+                  src="assets/screenshots/nanoamp-theme.png"
+                  alt="NanoAmp brushed-metal Winamp-style player screenshot"
+                  loading="eager"
+                />
+                <button type="button" class="shot-zoom-hint" id="zoom-btn" data-i18n="zoom_hint">Click to enlarge ⤢</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LCD Stats Bar -->
+    <section class="stats-section">
+      <div class="container stats-grid">
+        <div class="lcd-stat">
+          <div class="lcd-stat-val">~7.8 MB</div>
+          <div class="lcd-stat-lbl" data-i18n="stat_exe">Single Mono-EXE · 0 External DLLs</div>
+        </div>
+        <div class="lcd-stat">
+          <div class="lcd-stat-val accent-cyan">470+</div>
+          <div class="lcd-stat-lbl" data-i18n="stat_radio">Curated Radio Stations · 16 Genres</div>
+        </div>
+        <div class="lcd-stat">
+          <div class="lcd-stat-val accent-amber">10-Band</div>
+          <div class="lcd-stat-lbl" data-i18n="stat_eq">Lock-Free Graphic EQ + Soft Limiter</div>
+        </div>
+        <div class="lcd-stat">
+          <div class="lcd-stat-val">10</div>
+          <div class="lcd-stat-lbl" data-i18n="stat_i18n">Built-in Languages · Instant Switch</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Section -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">HARDWARE-INSPIRED ENGINEERING</span>
+          <h2 data-i18n="feat_heading">Everything You Loved About Winamp — Rebuilt in Pure Rust</h2>
+          <p data-i18n="feat_sub">Designed to stay tiny, instant, portable, and unobtrusive across Windows, macOS, and Linux.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="metal-module feature-card">
+            <span class="screw tl" aria-hidden="true"></span>
+            <span class="screw tr" aria-hidden="true"></span>
+            <span class="screw bl" aria-hidden="true"></span>
+            <span class="screw br" aria-hidden="true"></span>
+            <div class="card-badge chip-green">MONO-EXE</div>
+            <h3 data-i18n="f1_title">Zero Dependencies &amp; Portable</h3>
+            <p data-i18n="f1_desc">
+              Statically linked native binary — no FFmpeg, no VLC, no Electron, no WebView2, no VC++ runtime DLLs.
+              Drop an empty <code>.portable</code> file next to <code>nanoamp.exe</code> to run 100% from a USB stick.
+            </p>
+          </article>
+
+          <article class="metal-module feature-card">
+            <span class="screw tl" aria-hidden="true"></span>
+            <span class="screw tr" aria-hidden="true"></span>
+            <span class="screw bl" aria-hidden="true"></span>
+            <span class="screw br" aria-hidden="true"></span>
+            <div class="card-badge chip-cyan">LIVE RADIO</div>
+            <h3 data-i18n="f2_title">Built-In Internet Radio (RAD)</h3>
+            <p data-i18n="f2_desc">
+              Pure-Rust HTTP/HTTPS (<code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>),
+              MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code>, and HLS <code>.m3u8</code>/<code>.ts</code> with live ICY song titles.
+            </p>
+          </article>
+
+          <article class="metal-module feature-card">
+            <span class="screw tl" aria-hidden="true"></span>
+            <span class="screw tr" aria-hidden="true"></span>
+            <span class="screw bl" aria-hidden="true"></span>
+            <span class="screw br" aria-hidden="true"></span>
+            <div class="card-badge chip-amber">AI &amp; C2PA</div>
+            <h3 data-i18n="f3_title">Suno, Udio &amp; C2PA Inspector</h3>
+            <p data-i18n="f3_desc">
+              Inspects prompts, <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, highlighted lyrics,
+              embedded cover art, <code>WOAS</code> Suno links, sidecar <code>.json</code>/<code>.txt</code>, and pure-Rust C2PA manifests.
+            </p>
+          </article>
+
+          <article class="metal-module feature-card">
+            <span class="screw tl" aria-hidden="true"></span>
+            <span class="screw tr" aria-hidden="true"></span>
+            <span class="screw bl" aria-hidden="true"></span>
+            <span class="screw br" aria-hidden="true"></span>
+            <div class="card-badge chip-green">DSP &amp; EQ</div>
+            <h3 data-i18n="f4_title">10-Band EQ &amp; Live FFT Visualizer</h3>
+            <p data-i18n="f4_desc">
+              Classic Winamp bands (60 Hz – 16 kHz) + Preamp powered by lock-free RBJ peaking biquads,
+              soft <code>tanh</code> anti-clipping limiter, 10 presets, 20-band spectrum analyzer &amp; oscilloscope — active on files and radio.
+            </p>
+          </article>
+
+          <article class="metal-module feature-card">
+            <span class="screw tl" aria-hidden="true"></span>
+            <span class="screw tr" aria-hidden="true"></span>
+            <span class="screw bl" aria-hidden="true"></span>
+            <span class="screw br" aria-hidden="true"></span>
+            <div class="card-badge chip-cyan">UI &amp; THEMES</div>
+            <h3 data-i18n="f5_title">Frameless, Transparent &amp; Multi-Monitor</h3>
+            <p data-i18n="f5_desc">
+              Borderless chassis with smooth negative-X/mixed-DPI multi-monitor dragging, <code>0%–100%</code> opacity slider,
+              Windowshade mini-bar (<code>Ctrl+W</code>), Always on Top (<code>Ctrl+A</code>), and live <strong>NanoAmp</strong> / <strong>Classic</strong> themes.
+            </p>
+          </article>
+
+          <article class="metal-module feature-card">
+            <span class="screw tl" aria-hidden="true"></span>
+            <span class="screw tr" aria-hidden="true"></span>
+            <span class="screw bl" aria-hidden="true"></span>
+            <span class="screw br" aria-hidden="true"></span>
+            <div class="card-badge chip-amber">RESILIENT</div>
+            <h3 data-i18n="f6_title">Device Selector &amp; Disconnect Watchdog</h3>
+            <p data-i18n="f6_desc">
+              Pick any output device via <code>OUT:</code>. An isolated background audio thread with a sample-heartbeat
+              watchdog recovers automatically to System Default if Bluetooth/USB headphones disconnect — zero UI freezes.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Internet Radio Directory Showcase -->
+    <section id="radio" class="section section-alt">
+      <div class="container">
+        <div class="metal-module split-module">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+
+          <div class="module-titlebar">
+            <span class="titlebar-text">NANOAMP INTERNET RADIO // 470+ STATIONS · 16 GENRES</span>
+            <span class="titlebar-stripes" aria-hidden="true"></span>
+            <span class="led-pill led-cyan">CC0 DIRECTORY</span>
+          </div>
+
+          <div class="split-grid">
+            <div>
+              <h2 data-i18n="radio_heading">Tune In Worldwide — Offline Ready, One-Click Sync</h2>
+              <p data-i18n="radio_desc">
+                NanoAmp ships with a curated snapshot of
+                <a href="https://github.com/deroverda/recommended-radio-streams" target="_blank" rel="noopener noreferrer">deroverda/recommended-radio-streams</a>
+                (CC0 public domain) so 470+ independent, underground, ambient, electronic, jazz, classical, rock, and chiptune
+                stations are ready immediately on launch.
+              </p>
+              <ul class="check-list">
+                <li data-i18n="radio_li1"><strong>One-Click ↻ SYNC</strong> fetches all 16 updated per-genre playlists straight from GitHub and caches them locally.</li>
+                <li data-i18n="radio_li2"><strong>+ URL Import</strong> adds any direct Icecast/SHOUTcast/HLS stream or remote <code>.m3u</code> / <code>.pls</code> playlist.</li>
+                <li data-i18n="radio_li3"><strong>Dedicated Radio Favorites (★)</strong> with instant <code>FAV</code> filter &amp; shuffle rotation.</li>
+                <li data-i18n="radio_li4"><strong>Live ICY Metadata</strong> scrolls the playing song title in the LCD marquee and links directly to each station's homepage.</li>
+              </ul>
+            </div>
+
+            <div class="lcd-genres-box">
+              <div class="lcd-box-title">BUNDLED GENRE PLAYLISTS (16)</div>
+              <div class="genre-chips">
+                <span>Ambient, Lo-Fi &amp; Chill</span>
+                <span>Electronic</span>
+                <span>Jazz &amp; Blues</span>
+                <span>Rock, Indie &amp; Folk</span>
+                <span>Funk, Soul, Hip-Hop &amp; Disco</span>
+                <span>Classical &amp; Opera</span>
+                <span>Video Game &amp; Chiptune</span>
+                <span>Decades &amp; Nostalgia</span>
+                <span>Global Independent</span>
+                <span>Campus &amp; Public Radio</span>
+                <span>Reggae &amp; Dub</span>
+                <span>Metal &amp; Heavy</span>
+                <span>World &amp; Regional</span>
+                <span>News &amp; Spoken Word</span>
+                <span>Experimental &amp; Scanners</span>
+                <span>Christmas &amp; Holiday</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AI Prompt & C2PA Inspector Showcase -->
+    <section id="ai" class="section">
+      <div class="container">
+        <div class="metal-module split-module">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+
+          <div class="module-titlebar">
+            <span class="titlebar-text">AI PROMPT, LYRICS &amp; C2PA PROVENANCE INSPECTOR</span>
+            <span class="titlebar-stripes" aria-hidden="true"></span>
+            <span class="led-pill led-amber">SUNO · UDIO · RIFFUSION</span>
+          </div>
+
+          <div class="split-grid">
+            <div class="lcd-code-panel">
+              <div class="lcd-code-header">
+                <span class="accent-green">Almeno Tu (Oltre lo schermo).mp3</span>
+                <span class="chip chip-green">C2PA OK</span>
+              </div>
+              <div class="lcd-code-tags">
+                <span class="chip chip-amber">AI: Suno</span>
+                <span class="chip chip-cyan">Model: chirp-auk-turbo-t2</span>
+                <span class="chip chip-green">Suno ↗</span>
+              </div>
+              <pre class="lcd-pre"><span class="tag-amber">[Style: Modern Italian Electro-Pop, Warm Analog Synths]</span>
+<span class="tag-cyan">[Production: Crisp punchy drums, wide vocal harmonies]</span>
+<span class="tag-red">[Negative tags: harsh distortion, muddy low end]</span>
+
+<span class="tag-amber">[Verse 1]</span>
+Luci blu nella notte che corre veloce...
+<span class="tag-ital">(soft synth arpeggio rising)</span></pre>
+            </div>
+
+            <div>
+              <h2 data-i18n="ai_heading">Built for Modern AI Music Libraries</h2>
+              <p data-i18n="ai_desc">
+                Generating tracks with Suno, Udio, or Riffusion? NanoAmp scans hundreds of files in milliseconds
+                and decodes every hidden metadata layer without leaving the player.
+              </p>
+              <ul class="check-list">
+                <li data-i18n="ai_li1"><strong>Lyrics-First View</strong> with syntax-colored <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, and arrangement cues.</li>
+                <li data-i18n="ai_li2"><strong>Pure-Rust C2PA Parser</strong> decodes <code>GEOB</code> JUMBF/CBOR manifests to reveal provider, exact model version, and creation timestamp.</li>
+                <li data-i18n="ai_li3"><strong>One-Click Prompt Copy</strong> &amp; direct browser jump via <code>WOAS</code> source URLs plus automatic sidecar <code>.json</code>/<code>.txt</code> loading.</li>
+                <li data-i18n="ai_li4"><strong>Multi-Field Search</strong> — filter your entire folder by title, artist, lyrics, style tag, or AI model name.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Keyboard Shortcuts & 10 Languages -->
+    <section id="shortcuts" class="section section-alt">
+      <div class="container two-col-cards">
+        <div class="metal-module">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+          <div class="module-titlebar">
+            <span class="titlebar-text" data-i18n="keys_title">CLASSIC WINAMP SHORTCUTS</span>
+            <span class="titlebar-stripes" aria-hidden="true"></span>
+          </div>
+          <div class="shortcut-list">
+            <div class="sc-row"><kbd>Space</kbd> / <kbd>C</kbd><span data-i18n="sc_playpause">Play / Pause</span></div>
+            <div class="sc-row"><kbd>Z</kbd> / <kbd>B</kbd><span data-i18n="sc_prevnext">Previous / Next Track or Radio</span></div>
+            <div class="sc-row"><kbd>V</kbd><span data-i18n="sc_stop">Stop</span></div>
+            <div class="sc-row"><kbd>←</kbd> / <kbd>→</kbd><span data-i18n="sc_seek">Seek ±5 seconds</span></div>
+            <div class="sc-row"><kbd>↑</kbd> / <kbd>↓</kbd><span data-i18n="sc_vol">Volume ±5%</span></div>
+            <div class="sc-row"><kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd><span data-i18n="sc_op">Window Opacity (0%–100%)</span></div>
+            <div class="sc-row"><kbd>J</kbd><span data-i18n="sc_jump">Jump to File / Filter</span></div>
+            <div class="sc-row"><kbd>F</kbd><span data-i18n="sc_fav">Toggle Favorite Star (★)</span></div>
+            <div class="sc-row"><kbd>S</kbd> / <kbd>R</kbd><span data-i18n="sc_sr">Shuffle / Cycle Repeat</span></div>
+            <div class="sc-row"><kbd>Ctrl</kbd>+<kbd>W</kbd><span data-i18n="sc_shade">Windowshade Mini-Bar</span></div>
+            <div class="sc-row"><kbd>Ctrl</kbd>+<kbd>A</kbd><span data-i18n="sc_ontop">Always on Top</span></div>
+            <div class="sc-row"><kbd>Alt</kbd>+<kbd>G</kbd>/<kbd>P</kbd>/<kbd>E</kbd><span data-i18n="sc_panels">Toggle EQ / AI / Playlist</span></div>
+          </div>
+        </div>
+
+        <div class="metal-module">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+          <div class="module-titlebar">
+            <span class="titlebar-text" data-i18n="langs_title">10 BUILT-IN LANGUAGES &amp; FORMATS</span>
+            <span class="titlebar-stripes" aria-hidden="true"></span>
+          </div>
+          <p class="panel-note" data-i18n="langs_note">
+            Switch interface languages instantaneously at runtime with zero external translation files:
+          </p>
+          <div class="lang-grid">
+            <span class="lang-chip"><b>EN</b> English</span>
+            <span class="lang-chip"><b>IT</b> Italiano</span>
+            <span class="lang-chip"><b>ES</b> Español</span>
+            <span class="lang-chip"><b>FR</b> Français</span>
+            <span class="lang-chip"><b>DE</b> Deutsch</span>
+            <span class="lang-chip"><b>PT</b> Português</span>
+            <span class="lang-chip"><b>NL</b> Nederlands</span>
+            <span class="lang-chip"><b>PL</b> Polski</span>
+            <span class="lang-chip"><b>TR</b> Türkçe</span>
+            <span class="lang-chip"><b>RU</b> Русский</span>
+          </div>
+
+          <div class="formats-block">
+            <div class="lcd-box-title" data-i18n="formats_title">SUPPORTED AUDIO &amp; STREAM FORMATS</div>
+            <div class="genre-chips">
+              <span>MP3</span>
+              <span>FLAC</span>
+              <span>WAV</span>
+              <span>OGG Vorbis</span>
+              <span>AAC / ADTS</span>
+              <span>M4A</span>
+              <span>M3U / M3U8</span>
+              <span>PLS</span>
+              <span>Icecast / ICY</span>
+              <span>SHOUTcast v1/v2</span>
+              <span>HLS (.m3u8 / .ts)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download & Build Section -->
+    <section id="download" class="section">
+      <div class="container">
+        <div class="metal-module download-module">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+
+          <div class="module-titlebar">
+            <span class="titlebar-text" data-i18n="dl_titlebar">GET NANOAMP // WINDOWS · MACOS · LINUX</span>
+            <span class="titlebar-stripes" aria-hidden="true"></span>
+            <span class="led-pill led-green">OPEN SOURCE</span>
+          </div>
+
+          <div class="download-grid">
+            <div>
+              <h2 data-i18n="dl_heading">Ready in Seconds</h2>
+              <p data-i18n="dl_desc">
+                Download a pre-built standalone binary from GitHub Releases, or compile NanoAmp yourself with Rust 1.100.1.
+              </p>
+              <div class="cta-row">
+                <a class="btn btn-primary" id="release-cta" href="https://github.com/matteobaccan/NanoAmp/releases" target="_blank" rel="noopener noreferrer">
+                  <span data-i18n="dl_releases">GitHub Releases</span> ↗
+                </a>
+                <a class="btn btn-secondary" href="https://github.com/matteobaccan/NanoAmp/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer" data-i18n="dl_arch">
+                  Architecture Docs
+                </a>
+                <a class="btn btn-ghost" href="https://github.com/matteobaccan/NanoAmp/blob/main/docs/METADATA.md" target="_blank" rel="noopener noreferrer" data-i18n="dl_meta">
+                  Metadata &amp; C2PA Guide
+                </a>
+              </div>
+            </div>
+
+            <div class="terminal-box">
+              <div class="terminal-head">
+                <span>BUILD FROM SOURCE (RUST 1.100.1)</span>
+                <button type="button" class="copy-btn" id="copy-cmd-btn" data-i18n="copy_btn">COPY</button>
+              </div>
+              <pre id="build-cmd">git clone https://github.com/matteobaccan/NanoAmp.git
+cd NanoAmp
+cargo build --release</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-left">
+        <img src="assets/icon-64.png" alt="NanoAmp" width="22" height="22" />
+        <span>
+          <strong>NanoAmp</strong> · Created by <a href="https://github.com/matteobaccan" target="_blank" rel="noopener noreferrer">Matteo Baccan</a> · MIT License
+        </span>
+      </div>
+      <div class="footer-right">
+        <a href="https://github.com/matteobaccan/NanoAmp" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/matteobaccan/NanoAmp/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/matteobaccan/NanoAmp/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+        <a href="https://github.com/deroverda/recommended-radio-streams" target="_blank" rel="noopener noreferrer">Radio Directory (CC0)</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Screenshot Lightbox Modal -->
+  <div class="lightbox" id="lightbox" hidden>
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close preview">×</button>
+    <img id="lightbox-img" src="" alt="NanoAmp enlarged screenshot" />
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
