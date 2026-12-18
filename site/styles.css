@@ -984,7 +984,7 @@ kbd {
   .split-grid,
   .two-col-cards,
   .download-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .feature-grid {
