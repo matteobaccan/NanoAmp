@@ -3,7 +3,7 @@
 // Author: by Matteo Baccan
 // License: MIT (see LICENSE file for details)
 
-use lofty::config::ParseOptions;
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::id3::v2::{Frame, GeneralEncapsulatedObject, Id3v2Tag};
 use lofty::iff::wav::WavFile;
 use lofty::mpeg::MpegFile;
@@ -278,8 +278,8 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
                         d.genre = Some(g.trim().to_string());
                     }
                 }
-                if let Some(y) = tag.year() {
-                    d.year = Some(y.to_string());
+                if let Some(date) = tag.date() {
+                    d.year = Some(date.year.to_string());
                 }
                 if load_cover_art && d.cover_art.is_none() {
                     if let Some(pic) = tag.pictures().first() {
@@ -301,7 +301,7 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
                                     parse_suno_comment_kv(&mut d, &val);
                                     ingest_custom_kv(&mut d, "comment", &val);
                                 }
-                                ItemKey::Lyrics => {
+                                ItemKey::Lyrics | ItemKey::UnsyncLyrics => {
                                     if d.lyrics.is_none()
                                         || val.len() > d.lyrics.as_ref().map(|s| s.len()).unwrap_or(0)
                                     {
@@ -486,7 +486,9 @@ fn parse_lofty_id3v2_tag(tag: &Id3v2Tag, d: &mut TrackDetails, load_cover_art: b
             }
             Frame::Binary(bin) => {
                 if id == "GEOB" {
-                    if let Ok(geob) = GeneralEncapsulatedObject::parse(&bin.data, bin.flags()) {
+                    if let Ok(geob) =
+                        GeneralEncapsulatedObject::parse(&bin.data, ParsingMode::Relaxed, bin.flags())
+                    {
                         let mime = geob.mime_type.as_deref().unwrap_or("");
                         let desc = geob.descriptor.as_deref().unwrap_or("");
                         let summary = format!(
@@ -1176,15 +1178,14 @@ fn extract_sidecar_json(val: &serde_json::Value, d: &mut TrackDetails) {
     }
 }
 
-fn lofty_item_key_name(key: &ItemKey) -> String {
+fn lofty_item_key_name(key: ItemKey) -> String {
     match key {
-        ItemKey::Unknown(name) => name.clone(),
         ItemKey::TrackTitle => "TITLE".to_string(),
         ItemKey::TrackArtist => "ARTIST".to_string(),
         ItemKey::AlbumTitle => "ALBUM".to_string(),
         ItemKey::Genre => "GENRE".to_string(),
         ItemKey::Comment => "COMMENT".to_string(),
-        ItemKey::Lyrics => "LYRICS".to_string(),
+        ItemKey::Lyrics | ItemKey::UnsyncLyrics => "LYRICS".to_string(),
         ItemKey::EncoderSoftware => "ENCODER".to_string(),
         ItemKey::AudioSourceUrl => "WOAS".to_string(),
         ItemKey::AudioFileUrl => "WOAF".to_string(),
@@ -1358,10 +1359,11 @@ Lost in this empty space...";
     }
 
     #[test]
-    fn unwraps_flac_vorbis_unknown_keys() {
-        assert_eq!(lofty_item_key_name(&ItemKey::Unknown("PROMPT".into())), "PROMPT");
-        assert_eq!(lofty_item_key_name(&ItemKey::Lyrics), "LYRICS");
-        assert_eq!(lofty_item_key_name(&ItemKey::Comment), "COMMENT");
+    fn maps_lofty_item_keys_to_labels() {
+        assert_eq!(lofty_item_key_name(ItemKey::Lyrics), "LYRICS");
+        assert_eq!(lofty_item_key_name(ItemKey::UnsyncLyrics), "LYRICS");
+        assert_eq!(lofty_item_key_name(ItemKey::Comment), "COMMENT");
+        assert_eq!(lofty_item_key_name(ItemKey::AudioSourceUrl), "WOAS");
     }
 
     #[test]
