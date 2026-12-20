@@ -78,7 +78,7 @@
           <div class="hero-grid">
             <div class="hero-copy">
               <div class="badge-row">
-                <span class="chip chip-green" data-i18n="badge_mono">Single Mono-EXE (~6.1 MB)</span>
+                <span class="chip chip-green" data-i18n="badge_mono">Single Mono-EXE (~6.4 MB)</span>
                 <span class="chip chip-cyan" data-i18n="badge_deps">Zero External Dependencies</span>
                 <span class="chip chip-amber" data-i18n="badge_cpu">No Dedicated GPU Needed</span>
               </div>
@@ -86,13 +86,13 @@
               <h1 data-i18n="hero_title">
                 Classic Winamp Spirit.<br />
                 <span class="accent-green">Pure Rust Speed.</span><br />
-                <span class="accent-amber">Live Radio &amp; AI Tags Built In.</span>
+                <span class="accent-amber">Live Radio, REC &amp; AI Tags Built In.</span>
               </h1>
 
               <p class="hero-lead" data-i18n="hero_lead">
-                Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream
-                470+ curated Internet radio stations — complete with a lock-free 10-band Graphic EQ,
-                live spectrum analyzer, 10 languages, and Suno/Udio AI prompt &amp; C2PA provenance inspection.
+                Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream &amp; record
+                470+ curated Internet radio stations — complete with a lock-free 10-band EQ, ReplayGain, speed control,
+                synced .lrc lyrics, Windows System Tray, 10 languages, and Suno/Udio AI prompt &amp; C2PA inspection.
               </p>
 
               <div class="cta-row">
@@ -111,8 +111,8 @@
                   <span class="lcd-play-indicator">▶ 01:42</span>
                   <div class="lcd-marquee-wrap">
                     <div class="lcd-marquee-track">
-                      <span>NANOAMP v0.2.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
-                      <span aria-hidden="true">NANOAMP v0.2.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
+                      <span>NANOAMP v0.2.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO &amp; LOSSLESS ● REC (±20s AUTO-SPLIT) &nbsp;***&nbsp; 10-BAND EQ + REPLAYGAIN + SPEED &nbsp;***&nbsp; SYNCED .LRC LYRICS &amp; ALT+3 TAG EDITOR &nbsp;***&nbsp; SYSTEM TRAY &nbsp;***&nbsp;&nbsp;</span>
+                      <span aria-hidden="true">NANOAMP v0.2.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO &amp; LOSSLESS ● REC (±20s AUTO-SPLIT) &nbsp;***&nbsp; 10-BAND EQ + REPLAYGAIN + SPEED &nbsp;***&nbsp; SYNCED .LRC LYRICS &amp; ALT+3 TAG EDITOR &nbsp;***&nbsp; SYSTEM TRAY &nbsp;***&nbsp;&nbsp;</span>
                     </div>
                   </div>
                 </div>
@@ -154,7 +154,7 @@
     <section class="stats-section">
       <div class="container stats-grid">
         <div class="lcd-stat">
-          <div class="lcd-stat-val">~6.1 MB</div>
+          <div class="lcd-stat-val">~6.4 MB</div>
           <div class="lcd-stat-lbl" data-i18n="stat_exe">Single Mono-EXE · 0 External DLLs</div>
         </div>
         <div class="lcd-stat">
@@ -200,11 +200,11 @@
             <span class="screw tr" aria-hidden="true"></span>
             <span class="screw bl" aria-hidden="true"></span>
             <span class="screw br" aria-hidden="true"></span>
-            <div class="card-badge chip-cyan">LIVE RADIO</div>
-            <h3 data-i18n="f2_title">Built-In Internet Radio (RAD)</h3>
+            <div class="card-badge chip-cyan">RADIO &amp; ● REC</div>
+            <h3 data-i18n="f2_title">Live Radio &amp; Lossless Recorder</h3>
             <p data-i18n="f2_desc">
-              HTTP/HTTPS (OS-native TLS / <code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>),
-              MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code>, and HLS <code>.m3u8</code>/<code>.ts</code> with live ICY song titles.
+              HTTP/HTTPS streaming for Icecast, SHOUTcast (<code>ICY 200 OK</code>), MP3, AAC, OGG, FLAC, <code>.pls</code>, and HLS
+              plus lossless <code>● REC</code> with <strong>±20s Auto-Split</strong>, automatic ID3v2 tags, and decoupled output switching.
             </p>
           </article>
 
@@ -213,11 +213,11 @@
             <span class="screw tr" aria-hidden="true"></span>
             <span class="screw bl" aria-hidden="true"></span>
             <span class="screw br" aria-hidden="true"></span>
-            <div class="card-badge chip-amber">AI &amp; C2PA</div>
-            <h3 data-i18n="f3_title">Suno, Udio &amp; C2PA Inspector</h3>
+            <div class="card-badge chip-amber">AI · LRC · TAGS</div>
+            <h3 data-i18n="f3_title">AI Inspector, Synced Lyrics &amp; Tag Editor</h3>
             <p data-i18n="f3_desc">
-              Inspects prompts, <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, highlighted lyrics,
-              embedded cover art, <code>WOAS</code> Suno links, sidecar <code>.json</code>/<code>.txt</code>, and pure-Rust C2PA manifests.
+              Extracts Suno/Udio prompts, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA provenance,
+              <strong>.lrc / SYLT synced karaoke lyrics</strong> (click-to-seek), and an inline <code>Alt+3</code> metadata tag editor.
             </p>
           </article>
 
@@ -227,10 +227,10 @@
             <span class="screw bl" aria-hidden="true"></span>
             <span class="screw br" aria-hidden="true"></span>
             <div class="card-badge chip-green">DSP &amp; EQ</div>
-            <h3 data-i18n="f4_title">10-Band EQ &amp; Live FFT Visualizer</h3>
+            <h3 data-i18n="f4_title">10-Band EQ, ReplayGain &amp; Speed</h3>
             <p data-i18n="f4_desc">
-              Classic Winamp bands (60 Hz – 16 kHz) + Preamp powered by lock-free RBJ peaking biquads,
-              soft <code>tanh</code> anti-clipping limiter, 10 presets, 20-band spectrum analyzer &amp; oscilloscope — active on files and radio.
+              Lock-free 10-band RBJ EQ + custom presets (<code>SAVE/DEL</code>), soft 25ms fade, <strong>ReplayGain</strong>,
+              <code>0.5x–2.0x</code> playback speed, <strong>A-B Loop</strong>, and <strong>Sleep Timer (ZZZ)</strong> with 10s fade-out.
             </p>
           </article>
 
@@ -239,11 +239,11 @@
             <span class="screw tr" aria-hidden="true"></span>
             <span class="screw bl" aria-hidden="true"></span>
             <span class="screw br" aria-hidden="true"></span>
-            <div class="card-badge chip-cyan">UI &amp; THEMES</div>
-            <h3 data-i18n="f5_title">Frameless, Transparent &amp; Multi-Monitor</h3>
+            <div class="card-badge chip-cyan">UI · TRAY · PL</div>
+            <h3 data-i18n="f5_title">System Tray, Multi-Select &amp; Queue</h3>
             <p data-i18n="f5_desc">
-              Borderless chassis with smooth negative-X/mixed-DPI multi-monitor dragging, <code>0%–100%</code> opacity slider,
-              Windowshade mini-bar (<code>Ctrl+W</code>), Always on Top (<code>Ctrl+A</code>), and live <strong>NanoAmp</strong> / <strong>Classic</strong> themes.
+              Borderless multi-monitor chrome, <code>0%–100%</code> opacity, native Windows <strong>System Tray</strong> with red <code>REC</code> LED,
+              <code>SEL</code> multi-select loop, Winamp <code>Q</code> queue, <code>MISC</code> playlist ops, and startup resume.
             </p>
           </article>
 
@@ -253,10 +253,10 @@
             <span class="screw bl" aria-hidden="true"></span>
             <span class="screw br" aria-hidden="true"></span>
             <div class="card-badge chip-amber">RESILIENT</div>
-            <h3 data-i18n="f6_title">Device Selector &amp; Disconnect Watchdog</h3>
+            <h3 data-i18n="f6_title">Decoupled Output &amp; Watchdog</h3>
             <p data-i18n="f6_desc">
-              Pick any output device via <code>OUT:</code>. An isolated background audio thread with a sample-heartbeat
-              watchdog recovers automatically to System Default if Bluetooth/USB headphones disconnect — zero UI freezes.
+              Switch <code>OUT:</code> audio devices live without dropping radio streams or splitting active recordings.
+              Isolated audio worker with heartbeat watchdog recovers automatically if Bluetooth/USB disconnects.
             </p>
           </article>
         </div>
@@ -290,8 +290,8 @@
               <ul class="check-list">
                 <li data-i18n="radio_li1"><strong>One-Click ↻ SYNC</strong> fetches all 16 updated per-genre playlists straight from GitHub and caches them locally.</li>
                 <li data-i18n="radio_li2"><strong>+ URL Import</strong> adds any direct Icecast/SHOUTcast/HLS stream or remote <code>.m3u</code> / <code>.pls</code> playlist.</li>
-                <li data-i18n="radio_li3"><strong>Dedicated Radio Favorites (★)</strong> with instant <code>FAV</code> filter &amp; shuffle rotation.</li>
-                <li data-i18n="radio_li4"><strong>Live ICY Metadata</strong> scrolls the playing song title in the LCD marquee and links directly to each station's homepage.</li>
+                <li data-i18n="radio_li3"><strong>Lossless ● REC Recorder</strong> with bidirectional <code>±20s</code> <code>SPLIT: AUTO</code> (handles early &amp; late ICY titles), per-station <code>+Ns</code> delay, <code>MAX:</code> rotation, and automatic ID3v2 tags.</li>
+                <li data-i18n="radio_li4"><strong>Decoupled LiveRadioFeed &amp; Favorites (★)</strong> — switch <code>OUT:</code> devices without breaking REC, with live ICY marquee and homepage links.</li>
               </ul>
             </div>
 
@@ -396,8 +396,11 @@ Luci blu nella notte che corre veloce...
             <div class="sc-row"><kbd>J</kbd><span data-i18n="sc_jump">Jump to File / Filter</span></div>
             <div class="sc-row"><kbd>F</kbd><span data-i18n="sc_fav">Toggle Favorite Star (★)</span></div>
             <div class="sc-row"><kbd>S</kbd> / <kbd>R</kbd><span data-i18n="sc_sr">Shuffle / Cycle Repeat</span></div>
-            <div class="sc-row"><kbd>Ctrl</kbd>+<kbd>W</kbd><span data-i18n="sc_shade">Windowshade Mini-Bar</span></div>
-            <div class="sc-row"><kbd>Ctrl</kbd>+<kbd>A</kbd><span data-i18n="sc_ontop">Always on Top</span></div>
+            <div class="sc-row"><kbd>Q</kbd> / <kbd>Shift</kbd>+<kbd>Q</kbd><span data-i18n="sc_queue">Winamp Queue / Clear Queue</span></div>
+            <div class="sc-row"><kbd>[</kbd> / <kbd>]</kbd> / <kbd>\</kbd><span data-i18n="sc_ab">A-B Loop (Set A / B / Clear)</span></div>
+            <div class="sc-row"><kbd>Alt</kbd>+<kbd>3</kbd><span data-i18n="sc_tagedit">Inline ID3 / Tag Editor</span></div>
+            <div class="sc-row"><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd><span data-i18n="sc_sleep">Sleep Timer (ZZZ)</span></div>
+            <div class="sc-row"><kbd>Ctrl</kbd>+<kbd>W</kbd> / <kbd>Ctrl</kbd>+<kbd>A</kbd><span data-i18n="sc_shade">Windowshade / Always on Top</span></div>
             <div class="sc-row"><kbd>Alt</kbd>+<kbd>G</kbd>/<kbd>P</kbd>/<kbd>E</kbd><span data-i18n="sc_panels">Toggle EQ / AI / Playlist</span></div>
           </div>
         </div>
@@ -519,6 +522,6 @@ cargo build --release</pre>
     <img id="lightbox-img" src="" alt="NanoAmp enlarged screenshot" />
   </div>
 
-  <script src="script.js?v=3"></script>
+  <script src="script.js?v=4"></script>
 </body>
 </html>

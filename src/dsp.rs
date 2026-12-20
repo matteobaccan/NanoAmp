@@ -81,11 +81,20 @@ pub struct SharedDspParams {
     eq_enabled: AtomicBool,
     preamp_bits: AtomicU32,
     band_bits: [AtomicU32; EQ_BAND_COUNT],
+    replay_gain_enabled: AtomicBool,
+    replay_gain_db_bits: AtomicU32,
+    speed_bits: AtomicU32,
     generation: AtomicU64,
 }
 
 impl SharedDspParams {
-    pub fn new(volume: f32, balance: f32, eq_enabled: bool, preamp_db: f32, bands_db: [f32; 10]) -> Arc<Self> {
+    pub fn new(
+        volume: f32,
+        balance: f32,
+        eq_enabled: bool,
+        preamp_db: f32,
+        bands_db: [f32; 10],
+    ) -> Arc<Self> {
         Arc::new(Self {
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             balance_bits: AtomicU32::new(balance.clamp(-1.0, 1.0).to_bits()),
@@ -94,6 +103,9 @@ impl SharedDspParams {
             band_bits: std::array::from_fn(|i| {
                 AtomicU32::new(bands_db[i].clamp(-12.0, 12.0).to_bits())
             }),
+            replay_gain_enabled: AtomicBool::new(false),
+            replay_gain_db_bits: AtomicU32::new(0.0_f32.to_bits()),
+            speed_bits: AtomicU32::new(1.0_f32.to_bits()),
             generation: AtomicU64::new(1),
         })
     }
@@ -153,6 +165,42 @@ impl SharedDspParams {
 
     pub fn band_db(&self, band: usize) -> f32 {
         f32::from_bits(self.band_bits[band].load(Ordering::Relaxed))
+    }
+
+    pub fn set_replay_gain_enabled(&self, enabled: bool) {
+        self.replay_gain_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_replay_gain_db(&self, db: f32) {
+        self.replay_gain_db_bits
+            .store(db.clamp(-24.0, 24.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn replay_gain_db(&self) -> f32 {
+        f32::from_bits(self.replay_gain_db_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn effective_replay_gain_linear(&self) -> f32 {
+        if !self.replay_gain_enabled.load(Ordering::Relaxed) {
+            return 1.0;
+        }
+        let db = self.replay_gain_db();
+        if db.abs() < 0.01 {
+            1.0
+        } else {
+            10.0_f32.powf(db / 20.0)
+        }
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        self.speed_bits
+            .store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.speed_bits.load(Ordering::Relaxed)).clamp(0.5, 2.0)
     }
 
     pub fn generation(&self) -> u64 {

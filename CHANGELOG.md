@@ -2,9 +2,30 @@
 
 All notable changes to **NanoAmp** will be documented in this file.
 
-## [0.2.0] - 2026-12-20
+## [0.2.0] - 2026-12-21
 
 ### Added
+- **Lossless Live Internet Radio Recorder (`● REC`) & Decoupled Radio Feed (`LiveRadioFeed`)**:
+  - Records live MP3/AAC/OGG/FLAC radio streams directly to a persistent output folder (`DIR`) with zero re-encoding and MP3/ADTS frame-sync alignment.
+  - **By-Song mode (`SONG` / `ByTrack`)**: saves `<Radio> - <Title>.<ext>` with **`SPLIT: AUTO` (±20 s / 40 s bidirectional rolling window)** — retains 20 seconds of continuously decoded audio frames *before* each ICY `StreamTitle` change and collects 20 seconds *after*, selecting the optimal silence gap (including quiet-intro trough detection) or crossfade energy valley whether the radio announces track titles early or late. Also supports per-station **`+Ns`** audio-time delay (`0..60s`).
+  - **Single-File mode (`SINGLE` / `SingleFile`)**: saves `<Radio> - YYYYMMDD_HHMMSS.<ext>` with optional automatic file rotation (`MAX:` minutes).
+  - **Automatic ID3v2 tagging**: writes `Title`, `Artist`, `Album`, `Genre`, `Year`, and `Comment` on recorded MP3s via `lofty`.
+  - **Decoupled Output Device Switching (`LiveRadioFeed`)**: HTTP streaming, `RadioRecorder`, and Symphonia decoding run independently of the OS audio output sink, so switching `OUT:` devices or recovering from Bluetooth/USB disconnects never reconnects the stream or splits/resets an active recording.
+- **Native Windows System Tray (`src/tray.rs`)**:
+  - Zero-dependency Win32 `Shell_NotifyIconW` tray integration with a titlebar `T` toggle so `_` minimizes NanoAmp to the notification area.
+  - Displays a live track/radio tooltip, localized right-click context menu (*Restore*, *Play / Pause*, *Previous*, *Next*, *Stop*, *Exit*), and a high-contrast **red LED `REC` dot** overlaid on the tray icon whenever radio recording is active, with synchronous `NIM_DELETE` teardown on exit.
+- **Playlist Multi-Selection Loop (`SEL`), Winamp Queue (`Q`) & Advanced Playlist Ops (`MISC`)**:
+  - `Ctrl+Click` / `Shift+Click` multi-selection loop restricting playback, shuffle, repeat, and `.m3u8` export strictly to the selection (`Esc` clears).
+  - FIFO playback queue (`Q` / `Shift+Q`) with `[1]`, `[2]`, `[3]` badges and `Q: N ×` clear pill.
+  - `Delete` (remove from playlist), `Ctrl+↑` / `Ctrl+↓` (manual reorder with `SortMode::Manual`), `Ctrl+Shift+A` (select all visible), and `MISC` menu (*Randomize*, *Reverse*, *Remove duplicates*, *Remove missing files*).
+- **Custom EQ Presets**: `SAVE` and `DEL` custom presets in the 10-band Graphic Equalizer, persisted in `config.json`.
+- **Inline ID3 / Metadata Tag Editor (`Alt+3`)**: edit `Title`, `Artist`, `Album`, `Genre`, `Year`, and `Comment` directly in the `TAGS & C2PA` tab with automatic Windows file-lock handling when editing the active playing track.
+- **Sleep Timer (`ZZZ` / `Ctrl+Shift+T`)**: `15m / 30m / 45m / 60m`, custom minutes, or *End of track* with smooth final 10-second fade-out and selectable *Stop playback* or *Close NanoAmp* action.
+- **Resume Playback on Startup**: remembers the last played track & exact position (restored paused) or last radio station across restarts.
+- **A-B Section Loop (`[` / `]` / `\`)**: repeat any track segment with visual markers and shaded highlight directly on the seekbar.
+- **Soft Fade, ReplayGain (`RG`) & Playback Speed (`0.5x – 2.0x`)**: clickless ~25 ms linear fade envelope on start/seek/pause/resume/stop, `REPLAYGAIN_TRACK_GAIN` / `REPLAYGAIN_ALBUM_GAIN` normalization before the soft `tanh` limiter, and a lock-free fractional resampler with accurate track position tracking.
+- **Synchronized Karaoke Lyrics (`.lrc` & ID3v2 `SYLT`)**: highlights the active lyric line in real time, auto-scrolls smoothly, and lets you click any line to seek directly to that timestamp.
+- **Instant Window & Process Close**: clicking `×` or pressing `Alt+F4` synchronously flushes/tags any active recording, removes the tray icon, saves resume state & config, hides the window immediately, and exits cleanly.
 - **Automatic OS language detection** (`Language::detect_system()` in `src/i18n.rs`): automatically selects the matching UI language among the 10 built-in languages on first launch across Windows (`GetUserDefaultUILanguage`), Linux/Unix (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), and macOS (`AppleLanguages`), with zero external dependencies while preserving manual user overrides in `config.json`.
 - **Subsetted & deflate-compressed embedded UI fonts** (`assets/fonts/Ubuntu-Light.ttf` and `Hack-Regular.ttf` with licenses `UFL.txt` and `Hack-Regular.txt`), compressed at build time in `build.rs` (**58.3 KB** total in binary vs. 658.8 KB raw) with 100% glyph coverage across all 10 UI languages and bundled radio metadata.
 

@@ -47,10 +47,11 @@ This document captures the architecture, design constraints, coding conventions,
 │   ├── main.rs                   # Entry point, CLI path & --screenshot <out.png>, embedded icon, viewport sizing
 │   ├── config.rs                 # Persistent & portable JSON config (nanoamp.json/.portable or OS config dir)
 │   ├── i18n.rs                   # 10-language static UI strings, OS locale auto-detection + completeness unit tests
-│   ├── metadata.rs               # Lofty ID3v2/FLAC/WAV/OGG/M4A, built-in C2PA (GEOB/JUMBF/CBOR), Suno/Udio & sidecar parser
-│   ├── radio.rs                  # CC0 radio directory, GitHub sync, HTTP/HTTPS/ICY/PLS/HLS streamer & Symphonia source
-│   ├── dsp.rs                    # Lock-free atomic DSP bridge, 10-band RBJ biquad EQ, tanh limiter, pure-Rust 1024-pt radix-2 FFT
-│   ├── audio.rs                  # Isolated background audio worker thread, device switch & disconnect watchdog
+│   ├── metadata.rs               # Lofty ID3v2/FLAC/WAV/OGG/M4A + tag editor, C2PA (GEOB/JUMBF/CBOR), Suno/Udio, ReplayGain & .lrc/SYLT
+│   ├── radio.rs                  # CC0 radio directory, GitHub sync, decoupled LiveRadioFeed, lossless ±20s Auto-Split REC & ID3v2 tagger
+│   ├── dsp.rs                    # Lock-free atomic DSP bridge (EQ, ReplayGain, Speed), 10-band RBJ biquad EQ, tanh limiter, 1024-pt FFT
+│   ├── audio.rs                  # Isolated background audio worker thread, soft fade, speed resampler, device switch & disconnect watchdog
+│   ├── tray.rs                   # Native Win32 System Tray (Shell_NotifyIconW), localized context menu & red REC LED icon badge
 │   ├── win_drag.rs               # Multi-monitor mixed-DPI physical-pixel borderless window dragger (Win32)
 │   └── ui/
 │       ├── theme.rs              # Theme palettes (NanoAmp hardware chrome & NanoAmp Classic) + 0%–100% opacity
@@ -65,7 +66,8 @@ This document captures the architecture, design constraints, coding conventions,
 │   ├── index.html / styles.css / script.js
 ├── docs/
 │   ├── ARCHITECTURE.md
-│   └── METADATA.md
+│   ├── METADATA.md
+│   └── ROADMAP.md                # Full specs for completed Phase 0 + planned Phases 1–4 & multi-PC agent handoff
 └── .github/workflows/
     ├── ci.yml                    # Build & test on Windows, Ubuntu, macOS
     ├── release.yml               # 6-platform release (Win x64/arm64 .zip, Linux x64/arm64 .tar.gz, macOS arm64/x64 .tar.gz)
@@ -92,15 +94,21 @@ This document captures the architecture, design constraints, coding conventions,
   - Defaults to the **LYRICS** tab (not Prompt).
   - Full-width layout; extracts `[Style]`, `[Production]`, `[Negative tags]`, directives, raw tags, C2PA provenance (`GEOB` JUMBF/CBOR), embedded `APIC` cover art, `WOAS` Suno URLs (stripping trailing `\0`), and sidecar `.json`/`.txt`.
   - Automatically displays a **Live Radio Station** card (now playing, genre, codec/bitrate, site link, `COPY URL`) when streaming radio.
-- **Playlist (`PL`) & Favorites (`★`)**:
+- **Playlist (`PL`), Favorites (`★`), Multi-Select Loop (`SEL`) & Queue (`Q`)**:
   - Keeps the playing track automatically centered/visible (`scroll_to_playing`).
   - Vector-drawn 5-point stars (`paint_star`) on every row and on the main deck (`F` shortcut).
   - `☆ FAV (N)` toggle right next to `SHUFFLE` filters and rotates continuously among favorites (for both local tracks and radio stations).
+  - **`Ctrl+Click` / `Shift+Click` Multi-Selection Loop**: selects multiple tracks (`selected_paths: BTreeSet<PathBuf>`), highlights them in cyan with a `SEL (N)` toggle pill, loops playback/shuffle/repeat strictly within the selection (`Esc` clears), and scopes `M3U8` export to the selection.
+  - **Winamp Queue (`Q` / `Shift+Q`)**: FIFO `play_queue: VecDeque<PathBuf>` with `[1]`, `[2]`, `[3]` badges and `Q: N ×` clear pill; queued items play next after the current track finishes without interrupting it.
   - `REP: 1` lights up **amber** (distinct from green `REP: ALL`) so single-track repeat is unmistakable.
-- **Internet Radio (`RAD`)**:
+- **Internet Radio (`RAD`) & Live Stream Recorder (`● REC`)**:
   - Sourced from the CC0 repo `https://github.com/deroverda/recommended-radio-streams` (470+ stations, 16 genres bundled in `assets/recommended-radio-streams.m3u`, updatable live via `↻ SYNC` into `radio_directory.json`).
   - Supports HTTP/HTTPS (`ureq` + OS-native `native-tls` on Windows/macOS, `rustls` + `native-certs` on Linux), vintage SHOUTcast v1 (`ICY 200 OK` raw TCP fallback), inline ICY `StreamTitle` demuxing, `.pls`, `.m3u`, and HLS `.m3u8` (including MPEG-TS `.ts` audio extraction) decoded via `symphonia` straight into `WinampDspSource`.
   - Users can add single stream URLs or import remote `.m3u`/`.pls`/text lists via `+ URL`.
+  - **Live Radio Recorder (`RadioRecorder` + decoupled `LiveRadioFeed` in `src/radio.rs`)**: lossless recording (no re-encoding, MP3/AAC frame-sync aligned, decoupled from output device switches so changing `OUT:` or Bluetooth disconnects never reset/split REC) with persistent folder (`DIR`), switchable `ByTrack` (`<Radio> - <Title>.<ext>`, with `SPLIT: AUTO` bidirectional 40 s / `±20 s` Symphonia RMS silence & crossfade valley analysis or per-station `+Ns` audio-time delay) vs `SingleFile` (`<Radio> - YYYYMMDD_HHMMSS.<ext>`, configurable max minutes rotation), and automatic ID3v2 tagging via `lofty`.
+- **Native System Tray (`src/tray.rs`) & Instant Shutdown**:
+  - Titlebar `T` toggle enables minimizing (`_`) to the Windows notification area (`Shell_NotifyIconW`) with live tooltip, localized right-click playback menu, and a high-contrast red LED dot overlaid on the tray icon while `● REC` is active.
+  - Clicking `×` or `Alt+F4` (`request_instant_close` / `close_requested` / `on_exit`) immediately saves resume state & `config.json`, synchronously removes any tray icon (`NIM_DELETE`), stops audio, synchronously flushes & ID3-tags any active recording, hides the window, and exits cleanly via `std::process::exit(0)`.
 
 ---
 
@@ -109,7 +117,7 @@ This document captures the architecture, design constraints, coding conventions,
 - **`eframe` / `egui 0.38` API notes**:
   - Implement `eframe::App::ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame)` (not `update`).
   - Use `egui::Panel::bottom(...)` / `egui::CentralPanel::default().show(ui, ...)`, `ctx.content_rect()`, `ctx.egui_wants_keyboard_input()`, `ctx.egui_is_using_pointer()`, `egui::Id::unique(...)`, `DroppedFile::path()`, and `ctx.request_screenshot(callback)`.
-  - Default `egui 0.38` fonts do **not** include emoji/media glyphs like `⏸` (`U+23F8`), `⏏` (`U+23CF`), `✓` (`U+2713`), or `★` (`U+2605`). Use safe glyphs (`||`, `▲`, `▶`, `◀`, `■`, `C2PA OK`) or custom vector painting (`paint_star`) to avoid `□` boxes.
+  - Embedded UI fonts (`assets/fonts/Ubuntu-Light.ttf` and `Hack-Regular.ttf`) are subsetted to `U+0020-007E, U+00A0-017F, U+03B1, U+0400-045F, U+0490-0491, U+2010-2027, U+2030, U+20AC, U+2122, U+2190-21FF, U+25A0-25FF, U+2600-266F` and deflate-compressed in `build.rs`. Do **not** use emojis (`📁`, `⏸`, `⏏`, `✓`, `★`) or out-of-range symbols (`∞`) in UI text; use safe glyphs (`||`, `▲`, `▶`, `◀`, `■`, `●`, `→`, `↗`, `↻`, `◎`, `C2PA OK`) or custom vector painting (`paint_star`) to avoid `□` boxes.
   - Apply theme visuals to **both** `egui::Theme::Dark` and `egui::Theme::Light` and call `ctx.set_theme(egui::Theme::Dark)` so `ComboBox` popups render with correct colors on frame 0.
 - **Audio Thread Isolation (`src/audio.rs`)**:
   - Never create, touch, or drop `rodio::OutputStream` or `Sink` on the GUI thread. All WASAPI/CoreAudio/ALSA interaction runs on the isolated background audio worker so a disconnected Bluetooth/USB/HDMI device can never freeze the UI.
@@ -128,7 +136,7 @@ This document captures the architecture, design constraints, coding conventions,
 ## 6. Build, Test & Release Commands
 
 ```bash
-# Unit tests (14 offline tests: DSP/FFT, metadata/C2PA/CBOR/Suno, i18n/OS locale, radio parsers)
+# Unit tests (25 offline tests: DSP/FFT/fade/ReplayGain/speed, metadata/C2PA/CBOR/Suno/LRC/tags, i18n/OS locale, config, playlist ops, radio parsers/decoupled feed & ±20s smart recorder/ID3)
 cargo test
 
 # Live Internet radio smoke test (requires network: GitHub sync + live HTTPS MP3 + .pls)
@@ -145,9 +153,10 @@ cargo build --release
 - User config & favorites live in `%APPDATA%\nanoamp\NanoAmp\config\config.json` (Windows), `~/.config/nanoamp/config.json` (Linux), or `~/Library/Application Support/com.nanoamp.NanoAmp/config.json` (macOS).
 - Placing an empty `.portable` file (or `nanoamp.json`) beside the binary switches both config and `radio_directory.json` to portable mode in the executable's folder.
 
-### Pending / Optional Follow-Ups (as of v0.2.0)
-- Standalone Windows release binary is now **6.13 MB** (~2.78 MB ZIP) with subsetted deflate-compressed fonts (`assets/fonts/`), `native-tls` on Windows/macOS, and `release_max_level_off` log stripping.
-- Open Renovate PRs:
-  - **PR #6** (`rfd` `0.15 → 0.18`): all CI checks green, ready to merge.
-  - **PR #5** (`lofty` `0.22 → 0.26`): requires a small update in `src/metadata.rs` (`&item.key()` and replacement for removed `ItemKey::Unknown`).
-- Release workflow (`release.yml`) targets 6 platforms (Windows x64/arm64 `.zip`, Linux x64/arm64 `.tar.gz`, macOS arm64/x64 `.tar.gz`), ready for tagging `v0.2.0`.
+### Roadmap & Multi-PC / Multi-Account Handoff
+- **Single source of truth for all planned & post-`v0.2.0` features**: read **`docs/ROADMAP.md`** before starting any new milestone. It contains complete technical specs, shortcut collision guardrails, binary size budgets, and a handoff checklist for Phases 0–4:
+  - **Phase 0 + Phase 1 + Phase 2.2 (shipped in `v0.2.0`)**: Lossless Radio `● REC` (bidirectional `±20 s` `SPLIT: AUTO`, per-station `+Ns`, `SingleFile` rotation, ID3v2 tagging, decoupled `LiveRadioFeed`), `SEL` multi-selection loop, Winamp `Q` queue, advanced playlist `MISC` ops, custom EQ presets, `Alt+3` tag editor, Sleep Timer, Resume on startup, A-B loop, Soft Fade + ReplayGain + Speed (`0.5x–2.0x`), `.lrc`/`SYLT` synced lyrics, Win32 System Tray with red `REC` LED badge, instant shutdown (`6.44 MB` Windows release binary, 25/25 unit tests).
+  - **Phase 2.1 (next in `v0.3.0`)**: Global Hotkeys / Media Keys (Win32 native `RegisterHotKey`, zero external DLLs).
+  - **Phase 3**: Dual-deck Crossfade, Expanded Visualizer + Analog Stereo VU Meter, Media Library & Play History.
+  - **Phase 4**: Classic Winamp `.wsz` Skin Loader and Retro Tracker formats (`.mod`/`.xm`/`.s3m`/`.it`).
+- Release workflow (`release.yml`) targets 6 platforms (Windows x64/arm64 `.zip`, Linux x64/arm64 `.tar.gz`, macOS arm64/x64 `.tar.gz`).

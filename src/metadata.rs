@@ -3,12 +3,13 @@
 // Author: by Matteo Baccan
 // License: MIT (see LICENSE file for details)
 
-use lofty::config::{ParseOptions, ParsingMode};
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::id3::v2::{Frame, GeneralEncapsulatedObject, Id3v2Tag};
 use lofty::iff::wav::WavFile;
 use lofty::mpeg::MpegFile;
 use lofty::prelude::{Accessor, AudioFile, ItemKey, TaggedFileExt};
 use lofty::probe::Probe;
+use lofty::tag::Tag;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -46,7 +47,24 @@ pub struct TrackSummary {
     pub style_preview: Option<String>,
     pub has_prompt_or_lyrics: bool,
     pub has_sidecar: bool,
+    pub replay_gain_db: Option<f32>,
     pub search_blob: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncedLyricLine {
+    pub time_secs: f32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditableTags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub year: Option<u32>,
+    pub comment: String,
 }
 
 impl TrackSummary {
@@ -70,7 +88,9 @@ pub struct TrackDetails {
     pub album: String,
     pub genre: Option<String>,
     pub year: Option<String>,
+    pub comment: Option<String>,
     pub encoder: Option<String>,
+    pub replay_gain_db: Option<f32>,
     pub duration: Duration,
     pub bitrate_kbps: u32,
     pub sample_rate_hz: u32,
@@ -94,6 +114,7 @@ pub struct TrackDetails {
     pub extra_prompt_meta: Vec<(String, String)>,
     pub arrangement_directives: Vec<String>,
     pub lyrics: Option<String>,
+    pub synced_lyrics: Vec<SyncedLyricLine>,
 
     // Sidecar (.json / .txt)
     pub sidecar_path: Option<PathBuf>,
@@ -210,6 +231,7 @@ pub fn read_track_summary(path: &Path) -> TrackSummary {
         style_preview,
         has_prompt_or_lyrics,
         has_sidecar: details.sidecar_path.is_some(),
+        replay_gain_db: details.replay_gain_db,
         search_blob: search_parts.join(" "),
     };
     // Drop unneeded memory immediately
@@ -298,8 +320,21 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
                             d.raw_tags.push((key.clone(), val.clone()));
                             match item.key() {
                                 ItemKey::Comment => {
+                                    if d.comment.is_none() {
+                                        d.comment = Some(val.clone());
+                                    }
                                     parse_suno_comment_kv(&mut d, &val);
                                     ingest_custom_kv(&mut d, "comment", &val);
+                                }
+                                ItemKey::ReplayGainTrackGain => {
+                                    if let Some(db) = parse_replay_gain_db(&val) {
+                                        d.replay_gain_db = Some(db);
+                                    }
+                                }
+                                ItemKey::ReplayGainAlbumGain => {
+                                    if d.replay_gain_db.is_none() {
+                                        d.replay_gain_db = parse_replay_gain_db(&val);
+                                    }
                                 }
                                 ItemKey::Lyrics | ItemKey::UnsyncLyrics => {
                                     if d.lyrics.is_none()
@@ -352,12 +387,19 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
         }
     }
 
-    // 3. Parse sidecar .json / .txt files if present beside the audio file
+    // 3. Parse sidecar .json / .txt / .lrc files if present beside the audio file
     parse_sidecar_files(path, &mut d);
+    parse_sidecar_lrc(path, &mut d);
 
-    // 4. Parse Suno/AI inline bracketed directives from lyrics/USLT
+    // 4. Parse Suno/AI inline bracketed directives from lyrics/USLT (and embedded LRC if present)
     if let Some(lyrics) = d.lyrics.clone() {
         extract_directives_from_lyrics(&lyrics, &mut d);
+        if d.synced_lyrics.is_empty() {
+            let parsed = parse_lrc_text(&lyrics);
+            if !parsed.is_empty() {
+                d.synced_lyrics = parsed;
+            }
+        }
     }
 
     // 5. Infer Suno URL from song ID if WOAS wasn't present
@@ -451,6 +493,9 @@ fn parse_lofty_id3v2_tag(tag: &Id3v2Tag, d: &mut TrackDetails, load_cover_art: b
                 };
                 let text = clean_id3_str(&c.content);
                 d.raw_tags.push((label, text.clone()));
+                if d.comment.is_none() && !text.is_empty() {
+                    d.comment = Some(text.clone());
+                }
                 parse_suno_comment_kv(d, &text);
                 ingest_custom_kv(d, &desc, &text);
             }
@@ -485,6 +530,17 @@ fn parse_lofty_id3v2_tag(tag: &Id3v2Tag, d: &mut TrackDetails, load_cover_art: b
                 }
             }
             Frame::Binary(bin) => {
+                if id == "SYLT" {
+                    let parsed = parse_id3v2_sylt(&bin.data);
+                    if !parsed.is_empty() && d.synced_lyrics.is_empty() {
+                        d.synced_lyrics = parsed;
+                    }
+                    d.raw_tags.push((
+                        id.clone(),
+                        format!("<SYLT {} lines, {} bytes>", d.synced_lyrics.len(), bin.data.len()),
+                    ));
+                    continue;
+                }
                 if id == "GEOB" {
                     if let Ok(geob) =
                         GeneralEncapsulatedObject::parse(&bin.data, ParsingMode::Relaxed, bin.flags())
@@ -631,6 +687,16 @@ fn ingest_custom_kv(d: &mut TrackDetails, key: &str, val: &str) {
         "lyrics" | "unsyncedlyrics" => {
             if d.lyrics.is_none() {
                 d.lyrics = Some(v.to_string());
+            }
+        }
+        "replaygain_track_gain" => {
+            if let Some(db) = parse_replay_gain_db(v) {
+                d.replay_gain_db = Some(db);
+            }
+        }
+        "replaygain_album_gain" => {
+            if d.replay_gain_db.is_none() {
+                d.replay_gain_db = parse_replay_gain_db(v);
             }
         }
         _ => {}
@@ -1238,6 +1304,279 @@ pub fn format_duration(d: Duration) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
+/// Parses ReplayGain strings such as `"-6.5 dB"`, `"+1.25 dB"`, or `"-4.2"`.
+pub fn parse_replay_gain_db(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim_end_matches("DB")
+        .trim();
+    let val = cleaned.parse::<f32>().ok()?;
+    if val.is_finite() {
+        Some(val.clamp(-24.0, 24.0))
+    } else {
+        None
+    }
+}
+
+/// Writes edited basic metadata tags (Title, Artist, Album, Genre, Year, Comment)
+/// directly to an audio file via `lofty`.
+pub fn write_track_tags(path: &Path, tags: &EditableTags) -> Result<(), String> {
+    let mut tagged_file = Probe::open(path)
+        .map_err(|e| format!("Cannot open file: {e}"))?
+        .read()
+        .map_err(|e| format!("Cannot read tags: {e}"))?;
+
+    let tag_type = tagged_file.primary_tag_type();
+    if tagged_file.tag(tag_type).is_none() {
+        tagged_file.insert_tag(Tag::new(tag_type));
+    }
+    let tag = tagged_file
+        .tag_mut(tag_type)
+        .ok_or_else(|| "Unsupported tag format".to_string())?;
+
+    let title = tags.title.trim();
+    if title.is_empty() {
+        tag.remove_title();
+    } else {
+        tag.set_title(title.to_string());
+    }
+    let artist = tags.artist.trim();
+    if artist.is_empty() {
+        tag.remove_artist();
+    } else {
+        tag.set_artist(artist.to_string());
+    }
+    let album = tags.album.trim();
+    if album.is_empty() {
+        tag.remove_album();
+    } else {
+        tag.set_album(album.to_string());
+    }
+    let genre = tags.genre.trim();
+    if genre.is_empty() {
+        tag.remove_genre();
+    } else {
+        tag.set_genre(genre.to_string());
+    }
+    if let Some(y) = tags.year {
+        tag.set_date(lofty::tag::items::Timestamp {
+            year: y.min(u32::from(u16::MAX)) as u16,
+            ..Default::default()
+        });
+    } else {
+        tag.remove_date();
+    }
+    let comment = tags.comment.trim();
+    if comment.is_empty() {
+        tag.remove_comment();
+    } else {
+        tag.set_comment(comment.to_string());
+    }
+
+    tagged_file
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| format!("Failed to save tags: {e}"))
+}
+
+fn parse_sidecar_lrc(path: &Path, d: &mut TrackDetails) {
+    let lrc_path = path.with_extension("lrc");
+    if !lrc_path.is_file() {
+        return;
+    }
+    if let Ok(content) = std::fs::read_to_string(&lrc_path) {
+        let parsed = parse_lrc_text(&content);
+        if !parsed.is_empty() {
+            d.synced_lyrics = parsed;
+            if d.lyrics.is_none() {
+                let plain: Vec<&str> = d
+                    .synced_lyrics
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !plain.is_empty() {
+                    d.lyrics = Some(plain.join("\n"));
+                }
+            }
+        }
+    }
+}
+
+/// Parses standard `.lrc` karaoke lyrics supporting `[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss]`,
+/// multi-timestamp lines (`[00:12.00][01:05.00]Chorus`), and `[offset:+/-ms]`.
+pub fn parse_lrc_text(content: &str) -> Vec<SyncedLyricLine> {
+    let mut offset_ms: f32 = 0.0;
+    let mut lines = Vec::new();
+
+    for raw in content.lines() {
+        let mut s = raw.trim().trim_start_matches('\u{feff}');
+        if s.is_empty() {
+            continue;
+        }
+        // Check [offset:...] metadata tag
+        if let Some(rest) = s
+            .strip_prefix("[offset:")
+            .or_else(|| s.strip_prefix("[OFFSET:"))
+        {
+            if let Some(end) = rest.find(']') {
+                if let Ok(ms) = rest[..end].trim().parse::<f32>() {
+                    offset_ms = ms;
+                }
+            }
+            continue;
+        }
+
+        let mut timestamps: Vec<f32> = Vec::new();
+        while s.starts_with('[') {
+            let Some(close) = s.find(']') else {
+                break;
+            };
+            let tag_inner = &s[1..close];
+            if let Some(secs) = parse_lrc_timestamp(tag_inner) {
+                timestamps.push(secs);
+                s = &s[close + 1..];
+            } else {
+                break;
+            }
+        }
+        if timestamps.is_empty() {
+            continue;
+        }
+        let text = s.trim().to_string();
+        for t in timestamps {
+            let adjusted = (t + offset_ms / 1000.0).max(0.0);
+            lines.push(SyncedLyricLine {
+                time_secs: adjusted,
+                text: text.clone(),
+            });
+        }
+    }
+
+    lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    lines
+}
+
+fn parse_lrc_timestamp(inner: &str) -> Option<f32> {
+    let (m_str, s_part) = inner.trim().split_once(':')?;
+    let mins: f32 = m_str.trim().parse().ok()?;
+    let secs: f32 = s_part.trim().replace(',', ".").parse().ok()?;
+    if mins >= 0.0 && secs >= 0.0 && secs < 60.0 {
+        Some(mins * 60.0 + secs)
+    } else {
+        None
+    }
+}
+
+/// Decodes an ID3v2 `SYLT` (Synchronized Lyrics/Text) binary frame (timestamp format = 2 ms).
+fn parse_id3v2_sylt(data: &[u8]) -> Vec<SyncedLyricLine> {
+    // Header: 1 byte encoding, 3 bytes language, 1 byte timestamp format (2 = ms), 1 byte content type
+    if data.len() < 8 {
+        return Vec::new();
+    }
+    let encoding = data[0];
+    let ts_format = data[4];
+    if ts_format != 2 {
+        return Vec::new();
+    }
+    let is_utf16 = encoding == 1 || encoding == 2;
+    let mut pos = 6usize;
+
+    // Skip null-terminated content descriptor
+    if let Some(next_pos) = skip_id3_string(data, pos, is_utf16) {
+        pos = next_pos;
+    } else {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    while pos < data.len() {
+        let Some((text, after_str)) = read_id3_string(data, pos, encoding) else {
+            break;
+        };
+        if after_str + 4 > data.len() {
+            break;
+        }
+        let ms = u32::from_be_bytes([
+            data[after_str],
+            data[after_str + 1],
+            data[after_str + 2],
+            data[after_str + 3],
+        ]);
+        pos = after_str + 4;
+        let cleaned = text.trim().to_string();
+        if !cleaned.is_empty() {
+            out.push(SyncedLyricLine {
+                time_secs: ms as f32 / 1000.0,
+                text: cleaned,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    out
+}
+
+fn skip_id3_string(data: &[u8], start: usize, is_utf16: bool) -> Option<usize> {
+    if is_utf16 {
+        let mut i = start;
+        while i + 1 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 {
+                return Some(i + 2);
+            }
+            i += 2;
+        }
+        None
+    } else {
+        let rel = data[start..].iter().position(|&b| b == 0)?;
+        Some(start + rel + 1)
+    }
+}
+
+fn read_id3_string(data: &[u8], start: usize, encoding: u8) -> Option<(String, usize)> {
+    let is_utf16 = encoding == 1 || encoding == 2;
+    let end_after_nul = skip_id3_string(data, start, is_utf16)?;
+    let raw = if is_utf16 {
+        &data[start..end_after_nul - 2]
+    } else {
+        &data[start..end_after_nul - 1]
+    };
+    let s = match encoding {
+        0 => raw.iter().map(|&b| b as char).collect(),
+        1 => decode_utf16_with_bom(raw),
+        2 => {
+            let u16s: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        }
+        _ => String::from_utf8_lossy(raw).into_owned(),
+    };
+    Some((s, end_after_nul))
+}
+
+fn decode_utf16_with_bom(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        let slice = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+            &raw[2..]
+        } else {
+            raw
+        };
+        let u16s: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1403,6 +1742,62 @@ Lost in this empty space...";
             assertions.get("c2pa.claim.n").map(String::as_str),
             Some("-5")
         );
+    }
+
+    #[test]
+    fn parses_replay_gain_and_lrc_and_writes_tags() {
+        assert_eq!(parse_replay_gain_db("-6.5 dB"), Some(-6.5));
+        assert_eq!(parse_replay_gain_db("+2.25 db"), Some(2.25));
+        assert_eq!(parse_replay_gain_db("invalid"), None);
+
+        let lrc = "\
+[offset:+500]
+[00:10.00]First line
+[00:12.50][01:02.25]Chorus line
+[00:05.00]Intro line";
+        let lines = parse_lrc_text(lrc);
+        assert_eq!(lines.len(), 4);
+        assert!((lines[0].time_secs - 5.5).abs() < 0.01);
+        assert_eq!(lines[0].text, "Intro line");
+        assert!((lines[1].time_secs - 10.5).abs() < 0.01);
+        assert!((lines[2].time_secs - 13.0).abs() < 0.01);
+        assert_eq!(lines[2].text, "Chorus line");
+        assert!((lines[3].time_secs - 62.75).abs() < 0.01);
+        assert_eq!(lines[3].text, "Chorus line");
+
+        // Write & read back tags on a synthetic MP3 file
+        let tmp = std::env::temp_dir().join(format!(
+            "nanoamp_tag_edit_{}.mp3",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut fake_mp3 = Vec::with_capacity(417 * 12);
+        for _ in 0..12 {
+            fake_mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            fake_mp3.extend_from_slice(&[0u8; 413]);
+        }
+        std::fs::write(&tmp, &fake_mp3).unwrap();
+
+        let edited = EditableTags {
+            title: "Midnight Signal".to_string(),
+            artist: "NanoWave".to_string(),
+            album: "Neon Dreams".to_string(),
+            genre: "Synthwave".to_string(),
+            year: Some(2026),
+            comment: "Edited in NanoAmp".to_string(),
+        };
+        write_track_tags(&tmp, &edited).expect("write_track_tags should succeed");
+        let details = read_track_details(&tmp);
+        assert_eq!(details.title, "Midnight Signal");
+        assert_eq!(details.artist, "NanoWave");
+        assert_eq!(details.album, "Neon Dreams");
+        assert_eq!(details.genre.as_deref(), Some("Synthwave"));
+        assert_eq!(details.year.as_deref(), Some("2026"));
+        assert_eq!(details.comment.as_deref(), Some("Edited in NanoAmp"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

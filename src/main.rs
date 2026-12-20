@@ -11,6 +11,7 @@ mod dsp;
 mod i18n;
 mod metadata;
 mod radio;
+mod tray;
 mod ui;
 mod win_drag;
 

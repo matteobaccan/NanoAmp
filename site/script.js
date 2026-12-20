@@ -205,13 +205,13 @@
       nav_ai: "AI & C2PA",
       nav_shortcuts: "Shortcuts",
       nav_download: "Download",
-      badge_mono: "Single Mono-EXE (~6.1 MB)",
+      badge_mono: "Single Mono-EXE (~6.4 MB)",
       badge_deps: "Zero External Dependencies",
       badge_cpu: "No Dedicated GPU Needed",
       hero_title:
-        'Classic Winamp Spirit.<br /><span class="accent-green">Pure Rust Speed.</span><br /><span class="accent-amber">Live Radio &amp; AI Tags Built In.</span>',
+        'Classic Winamp Spirit.<br /><span class="accent-green">Pure Rust Speed.</span><br /><span class="accent-amber">Live Radio, REC &amp; AI Tags Built In.</span>',
       hero_lead:
-        "Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream 470+ curated Internet radio stations — complete with a lock-free 10-band Graphic EQ, live spectrum analyzer, 10 languages, and Suno/Udio AI prompt & C2PA provenance inspection.",
+        "Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream & record 470+ curated Internet radio stations — complete with a lock-free 10-band EQ, ReplayGain, speed control, synced .lrc lyrics, Windows System Tray, 10 languages, and Suno/Udio AI prompt & C2PA inspection.",
       cta_download: "Download NanoAmp",
       cta_github: "View on GitHub",
       cta_build: "Build from Source",
@@ -229,21 +229,21 @@
       f1_title: "Zero Dependencies & Portable",
       f1_desc:
         "Statically linked native binary — no FFmpeg, no VLC, no Electron, no WebView2, no VC++ runtime DLLs. Drop an empty <code>.portable</code> file next to <code>nanoamp.exe</code> to run 100% from a USB stick.",
-      f2_title: "Built-In Internet Radio (RAD)",
+      f2_title: "Live Radio & Lossless Recorder",
       f2_desc:
-        "HTTP/HTTPS (OS-native TLS / <code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>), MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code>, and HLS <code>.m3u8</code>/<code>.ts</code> with live ICY song titles.",
-      f3_title: "Suno, Udio & C2PA Inspector",
+        "HTTP/HTTPS streaming for Icecast, SHOUTcast (<code>ICY 200 OK</code>), MP3, AAC, OGG, FLAC, <code>.pls</code>, and HLS plus lossless <code>● REC</code> with <strong>±20s Auto-Split</strong>, automatic ID3v2 tags, and decoupled output switching.",
+      f3_title: "AI Inspector, Synced Lyrics & Tag Editor",
       f3_desc:
-        "Inspects prompts, <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, highlighted lyrics, embedded cover art, <code>WOAS</code> Suno links, sidecar <code>.json</code>/<code>.txt</code>, and pure-Rust C2PA manifests.",
-      f4_title: "10-Band EQ & Live FFT Visualizer",
+        "Extracts Suno/Udio prompts, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA provenance, <strong>.lrc / SYLT synced karaoke lyrics</strong> (click-to-seek), and an inline <code>Alt+3</code> metadata tag editor.",
+      f4_title: "10-Band EQ, ReplayGain & Speed",
       f4_desc:
-        "Classic Winamp bands (60 Hz – 16 kHz) + Preamp powered by lock-free RBJ peaking biquads, soft <code>tanh</code> anti-clipping limiter, 10 presets, 20-band spectrum analyzer & oscilloscope — active on files and radio.",
-      f5_title: "Frameless, Transparent & Multi-Monitor",
+        "Lock-free 10-band RBJ EQ + custom presets (<code>SAVE/DEL</code>), soft 25ms fade, <strong>ReplayGain</strong>, <code>0.5x–2.0x</code> playback speed, <strong>A-B Loop</strong>, and <strong>Sleep Timer (ZZZ)</strong> with 10s fade-out.",
+      f5_title: "System Tray, Multi-Select & Queue",
       f5_desc:
-        "Borderless chassis with smooth negative-X/mixed-DPI multi-monitor dragging, <code>0%–100%</code> opacity slider, Windowshade mini-bar (<code>Ctrl+W</code>), Always on Top (<code>Ctrl+A</code>), and live <strong>NanoAmp</strong> / <strong>Classic</strong> themes.",
-      f6_title: "Device Selector & Disconnect Watchdog",
+        "Borderless multi-monitor chrome, <code>0%–100%</code> opacity, native Windows <strong>System Tray</strong> with red <code>REC</code> LED, <code>SEL</code> multi-select loop, Winamp <code>Q</code> queue, <code>MISC</code> playlist ops, and startup resume.",
+      f6_title: "Decoupled Output & Watchdog",
       f6_desc:
-        "Pick any output device via <code>OUT:</code>. An isolated background audio thread with a sample-heartbeat watchdog recovers automatically to System Default if Bluetooth/USB headphones disconnect — zero UI freezes.",
+        "Switch <code>OUT:</code> audio devices live without dropping radio streams or splitting active recordings. Isolated audio worker with heartbeat watchdog recovers automatically if Bluetooth/USB disconnects.",
       radio_heading: "Tune In Worldwide — Offline Ready, One-Click Sync",
       radio_desc:
         'NanoAmp ships with a curated snapshot of <a href="https://github.com/deroverda/recommended-radio-streams" target="_blank" rel="noopener noreferrer">deroverda/recommended-radio-streams</a> (CC0 public domain) so 470+ independent, underground, ambient, electronic, jazz, classical, rock, and chiptune stations are ready immediately on launch.',
@@ -252,9 +252,9 @@
       radio_li2:
         "<strong>+ URL Import</strong> adds any direct Icecast/SHOUTcast/HLS stream or remote <code>.m3u</code> / <code>.pls</code> playlist.",
       radio_li3:
-        "<strong>Dedicated Radio Favorites (★)</strong> with instant <code>FAV</code> filter & shuffle rotation.",
+        "<strong>Lossless ● REC Recorder</strong> with bidirectional <code>±20s</code> <code>SPLIT: AUTO</code> (handles early & late ICY titles), per-station <code>+Ns</code> delay, <code>MAX:</code> rotation, and automatic ID3v2 tags.",
       radio_li4:
-        "<strong>Live ICY Metadata</strong> scrolls the playing song title in the LCD marquee and links directly to each station's homepage.",
+        "<strong>Decoupled LiveRadioFeed & Favorites (★)</strong> — switch <code>OUT:</code> devices without breaking REC, with live ICY marquee and homepage links.",
       ai_heading: "Built for Modern AI Music Libraries",
       ai_desc:
         "Generating tracks with Suno, Udio, or Riffusion? NanoAmp scans hundreds of files in milliseconds and decodes every hidden metadata layer without leaving the player.",
@@ -276,8 +276,11 @@
       sc_jump: "Jump to File / Filter",
       sc_fav: "Toggle Favorite Star (★)",
       sc_sr: "Shuffle / Cycle Repeat",
-      sc_shade: "Windowshade Mini-Bar",
-      sc_ontop: "Always on Top",
+      sc_queue: "Winamp Queue / Clear Queue",
+      sc_ab: "A-B Loop (Set A / B / Clear)",
+      sc_tagedit: "Inline ID3 / Tag Editor",
+      sc_sleep: "Sleep Timer (ZZZ)",
+      sc_shade: "Windowshade / Always on Top",
       sc_panels: "Toggle EQ / AI / Playlist",
       langs_title: "10 BUILT-IN LANGUAGES & FORMATS",
       langs_note:
@@ -298,13 +301,13 @@
       nav_ai: "AI & C2PA",
       nav_shortcuts: "Scorciatoie",
       nav_download: "Download",
-      badge_mono: "Mono-EXE Singolo (~6,1 MB)",
+      badge_mono: "Mono-EXE Singolo (~6,4 MB)",
       badge_deps: "Zero Dipendenze Esterne",
       badge_cpu: "Nessuna GPU Dedicata",
       hero_title:
-        'Spirito Winamp Classico.<br /><span class="accent-green">Velocità Pure Rust.</span><br /><span class="accent-amber">Radio Live &amp; Tag AI Integrati.</span>',
+        'Spirito Winamp Classico.<br /><span class="accent-green">Velocità Pure Rust.</span><br /><span class="accent-amber">Radio Live, REC &amp; Tag AI Integrati.</span>',
       hero_lead:
-        "Copia un solo eseguibile leggerissimo ovunque e ascolta la tua libreria MP3/FLAC/WAV oppure 470+ radio streaming curate — con EQ grafico a 10 bande lock-free, spettro in tempo reale, 10 lingue e ispettore prompt AI (Suno/Udio) & C2PA.",
+        "Copia un solo eseguibile leggerissimo ovunque e ascolta la tua libreria MP3/FLAC/WAV oppure ascolta e registra 470+ radio streaming — con EQ a 10 bande, ReplayGain, velocità, testi sincronizzati .lrc, System Tray Windows, 10 lingue e ispettore prompt AI & C2PA.",
       cta_download: "Scarica NanoAmp",
       cta_github: "Apri su GitHub",
       cta_build: "Compila da Sorgente",
@@ -322,21 +325,21 @@
       f1_title: "Zero Dipendenze e Portabile",
       f1_desc:
         "Binario nativo linkato staticamente — niente FFmpeg, VLC, Electron, WebView2 o DLL runtime. Crea un file vuoto <code>.portable</code> accanto a <code>nanoamp.exe</code> per usarlo al 100% da chiavetta USB.",
-      f2_title: "Radio Streaming Integrata (RAD)",
+      f2_title: "Radio Live & Registratore Lossless",
       f2_desc:
-        "Streaming HTTP/HTTPS (TLS nativo OS / <code>rustls</code>) per Icecast, SHOUTcast (inclusi <code>ICY 200 OK</code>), MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code> e HLS <code>.m3u8</code>/<code>.ts</code> con titoli ICY in diretta.",
-      f3_title: "Ispettore Suno, Udio & C2PA",
+        "Streaming HTTP/HTTPS per Icecast, SHOUTcast (<code>ICY 200 OK</code>), MP3, AAC, OGG, FLAC, <code>.pls</code> e HLS più <code>● REC</code> lossless con <strong>Auto-Split ±20s</strong>, tag ID3v2 automatici e cambio uscita disaccoppiato.",
+      f3_title: "Ispettore AI, Testi .LRC & Editor Tag",
       f3_desc:
-        "Estrae prompt, <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, testi evidenziati, copertine, link Suno <code>WOAS</code>, sidecar <code>.json</code>/<code>.txt</code> e manifesti C2PA in pure Rust.",
-      f4_title: "EQ 10 Bande & Spettro FFT Live",
+        "Estrae prompt Suno/Udio, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA, <strong>testi karaoke sincronizzati .lrc / SYLT</strong> (click per seek) ed editor metadati inline <code>Alt+3</code>.",
+      f4_title: "EQ 10 Bande, ReplayGain & Velocità",
       f4_desc:
-        "Bande classiche Winamp (60 Hz – 16 kHz) + Preamp con filtri biquad RBJ lock-free, limiter morbido <code>tanh</code>, 10 preset, spettro a 20 bande e oscilloscopio — attivi su file locali e radio live.",
-      f5_title: "Senza Bordi, Trasparente & Multi-Monitor",
+        "EQ RBJ 10 bande lock-free + preset personalizzati (<code>SAVE/DEL</code>), soft fade 25ms, <strong>ReplayGain</strong>, velocità <code>0.5x–2.0x</code>, <strong>Loop A-B</strong> e <strong>Sleep Timer (ZZZ)</strong> con fade-out 10s.",
+      f5_title: "System Tray, Multi-Selezione & Coda",
       f5_desc:
-        "Finestra borderless fluida su setup multi-monitor (anche DPI misti e schermi a sinistra), trasparenza <code>0%–100%</code>, Windowshade (<code>Ctrl+W</code>), Always on Top (<code>Ctrl+A</code>) e doppio tema <strong>NanoAmp</strong> / <strong>Classic</strong>.",
-      f6_title: "Scelta Uscita Audio & Recovery",
+        "Finestra borderless multi-monitor, trasparenza <code>0%–100%</code>, <strong>System Tray</strong> Windows nativa con LED rosso <code>REC</code>, loop <code>SEL</code>, coda Winamp <code>Q</code>, menu <code>MISC</code> e ripresa all'avvio.",
+      f6_title: "Uscita Disaccoppiata & Watchdog",
       f6_desc:
-        "Scegli qualsiasi uscita audio da <code>OUT:</code>. Un thread audio isolato con watchdog rileva automaticamente le disconnessioni Bluetooth/USB e passa al device di sistema senza bloccare mai l'interfaccia.",
+        "Cambia uscita audio <code>OUT:</code> in diretta senza interrompere la radio né spezzare la registrazione in corso. Thread audio isolato con watchdog per recupero automatico su disconnessioni Bluetooth/USB.",
       radio_heading: "Sintonizzati nel Mondo — Subito Pronto, Aggiornamento in 1 Click",
       radio_desc:
         'NanoAmp integra uno snapshot curato di <a href="https://github.com/deroverda/recommended-radio-streams" target="_blank" rel="noopener noreferrer">deroverda/recommended-radio-streams</a> (pubblico dominio CC0): oltre 470 radio indipendenti, ambient, elettronica, jazz, classica, rock e chiptune pronte subito all\'avvio.',
@@ -345,9 +348,9 @@
       radio_li2:
         "<strong>+ URL</strong> aggiunge qualsiasi stream Icecast/SHOUTcast/HLS o playlist remota <code>.m3u</code> / <code>.pls</code>.",
       radio_li3:
-        "<strong>Preferiti Radio dedicati (★)</strong> con filtro <code>FAV</code> e rotazione shuffle.",
+        "<strong>Registratore ● REC Lossless</strong> con <code>SPLIT: AUTO</code> bidirezionale <code>±20s</code> (gestisce titoli in anticipo o ritardo), ritardo <code>+Ns</code> per stazione, rotazione <code>MAX:</code> e tag ID3v2 automatici.",
       radio_li4:
-        "<strong>Metadati ICY Live</strong> con il brano in onda che scorre nel display LCD e link al sito ufficiale della stazione.",
+        "<strong>LiveRadioFeed Disaccoppiato & Preferiti (★)</strong> — cambi device <code>OUT:</code> senza resettare il REC, con titoli ICY live e link ai siti.",
       ai_heading: "Pensato per Librerie di Musica AI",
       ai_desc:
         "Crei brani con Suno, Udio o Riffusion? NanoAmp scansiona centinaia di file in millisecondi e decodifica ogni metadato nascosto direttamente nel player.",
@@ -369,8 +372,11 @@
       sc_jump: "Cerca / Jump to File",
       sc_fav: "Preferito (★)",
       sc_sr: "Shuffle / Ripetizione",
-      sc_shade: "Barra Windowshade",
-      sc_ontop: "Sempre in primo piano",
+      sc_queue: "Coda Winamp / Svuota coda",
+      sc_ab: "Loop A-B (Imposta A / B / Off)",
+      sc_tagedit: "Editor Tag ID3 inline",
+      sc_sleep: "Sleep Timer (ZZZ)",
+      sc_shade: "Windowshade / Sempre in primo piano",
       sc_panels: "Mostra/Nascondi EQ / AI / PL",
       langs_title: "10 LINGUE INTEGRATE & FORMATI",
       langs_note:

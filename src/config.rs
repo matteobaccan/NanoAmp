@@ -6,7 +6,7 @@
 use crate::i18n::Language;
 use crate::radio::RadioStation;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,42 @@ impl Default for VisualizerMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RadioRecordMode {
+    /// `<Radio Name> - <Title>.<ext>`, automatically splitting on ICY StreamTitle changes.
+    ByTrack,
+    /// `<Radio Name> - YYYYMMDD_HHMMSS.<ext>`, continuous file with optional max-minutes rotation.
+    SingleFile,
+}
+
+impl Default for RadioRecordMode {
+    fn default() -> Self {
+        Self::ByTrack
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RadioSplitMode {
+    /// Smart silence / low-energy dip detection across a 40 s window (-20 s .. +20 s around ICY tag,
+    /// handling both early and late metadata updates).
+    Auto,
+    /// Fixed audio-time delay in seconds (0 = immediate on ICY change, >0 = delay split by N seconds).
+    DelaySecs(u16),
+}
+
+impl Default for RadioSplitMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomEqPreset {
+    pub name: String,
+    pub preamp_db: f32,
+    pub bands_db: [f32; 10],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -80,6 +116,7 @@ pub struct AppConfig {
     pub eq_preamp_db: f32,
     pub eq_bands_db: [f32; 10],
     pub eq_preset_name: String,
+    pub custom_eq_presets: Vec<CustomEqPreset>,
     pub visualizer_mode: VisualizerMode,
     pub show_remaining_time: bool,
     pub show_lcd_time: bool,
@@ -88,12 +125,25 @@ pub struct AppConfig {
     pub theme: Theme,
     pub output_device: Option<String>,
     pub always_on_top: bool,
+    pub minimize_to_tray: bool,
     pub windowshade: bool,
     pub favorites: BTreeSet<PathBuf>,
     pub favorites_only: bool,
     pub favorite_radios: BTreeSet<String>,
     pub custom_radios: Vec<RadioStation>,
     pub radio_favorites_only: bool,
+    pub radio_record_dir: Option<PathBuf>,
+    pub radio_record_mode: RadioRecordMode,
+    pub radio_record_max_mins: u32,
+    pub radio_split_mode: RadioSplitMode,
+    pub radio_split_overrides: BTreeMap<String, RadioSplitMode>,
+    pub sleep_timer_mins: u32,
+    pub resume_on_startup: bool,
+    pub last_track_path: Option<PathBuf>,
+    pub last_track_pos_secs: f32,
+    pub last_radio_url: Option<String>,
+    pub replay_gain_enabled: bool,
+    pub playback_speed: f32,
 }
 
 impl Default for AppConfig {
@@ -111,6 +161,7 @@ impl Default for AppConfig {
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; 10],
             eq_preset_name: "Flat".to_string(),
+            custom_eq_presets: Vec::new(),
             visualizer_mode: VisualizerMode::Spectrum,
             show_remaining_time: false,
             show_lcd_time: true,
@@ -119,17 +170,60 @@ impl Default for AppConfig {
             theme: Theme::NanoAmp,
             output_device: None,
             always_on_top: false,
+            minimize_to_tray: cfg!(target_os = "windows"),
             windowshade: false,
             favorites: BTreeSet::new(),
             favorites_only: false,
             favorite_radios: BTreeSet::new(),
             custom_radios: Vec::new(),
             radio_favorites_only: false,
+            radio_record_dir: None,
+            radio_record_mode: RadioRecordMode::ByTrack,
+            radio_record_max_mins: 0,
+            radio_split_mode: RadioSplitMode::Auto,
+            radio_split_overrides: BTreeMap::new(),
+            sleep_timer_mins: 30,
+            resume_on_startup: true,
+            last_track_path: None,
+            last_track_pos_secs: 0.0,
+            last_radio_url: None,
+            replay_gain_enabled: false,
+            playback_speed: 1.0,
         }
     }
 }
 
 impl AppConfig {
+    /// Effective split strategy for `ByTrack` radio recording (per-station override if saved, else default).
+    pub fn effective_radio_split_mode(&self, station_url: Option<&str>) -> RadioSplitMode {
+        if let Some(url) = station_url {
+            if let Some(&mode) = self.radio_split_overrides.get(url) {
+                return mode;
+            }
+        }
+        self.radio_split_mode
+    }
+
+    /// Returns true if the given station has a custom per-station split override stored.
+    pub fn has_radio_split_override(&self, station_url: Option<&str>) -> bool {
+        station_url
+            .map(|u| self.radio_split_overrides.contains_key(u))
+            .unwrap_or(false)
+    }
+
+    /// Sets the split mode for the active station (saved per-station when a station URL is given,
+    /// or updates the global default when no station is playing).
+    pub fn set_radio_split_mode(&mut self, station_url: Option<&str>, mode: RadioSplitMode) {
+        if let Some(url) = station_url {
+            if mode == self.radio_split_mode {
+                self.radio_split_overrides.remove(url);
+            } else {
+                self.radio_split_overrides.insert(url.to_string(), mode);
+            }
+        } else {
+            self.radio_split_mode = mode;
+        }
+    }
     pub fn initial_window_height(&self) -> f32 {
         if self.windowshade {
             return 66.0;
@@ -236,5 +330,37 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_station_radio_split_mode_overrides() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.effective_radio_split_mode(None), RadioSplitMode::Auto);
+        assert_eq!(
+            cfg.effective_radio_split_mode(Some("https://radio.a/stream")),
+            RadioSplitMode::Auto
+        );
+        assert!(!cfg.has_radio_split_override(Some("https://radio.a/stream")));
+
+        // Setting a custom delay for Station A stores an override without affecting Station B
+        cfg.set_radio_split_mode(Some("https://radio.a/stream"), RadioSplitMode::DelaySecs(8));
+        assert_eq!(
+            cfg.effective_radio_split_mode(Some("https://radio.a/stream")),
+            RadioSplitMode::DelaySecs(8)
+        );
+        assert!(cfg.has_radio_split_override(Some("https://radio.a/stream")));
+        assert_eq!(
+            cfg.effective_radio_split_mode(Some("https://radio.b/stream")),
+            RadioSplitMode::Auto
+        );
+
+        // Resetting Station A back to default (`Auto`) cleans up the override entry
+        cfg.set_radio_split_mode(Some("https://radio.a/stream"), RadioSplitMode::Auto);
+        assert!(!cfg.has_radio_split_override(Some("https://radio.a/stream")));
     }
 }

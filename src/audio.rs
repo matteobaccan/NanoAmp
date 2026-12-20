@@ -4,7 +4,10 @@
 // License: MIT (see LICENSE file for details)
 
 use crate::dsp::{AudioTap, GraphicEqBank, SharedDspParams};
-use crate::radio::{open_live_stream_source, LiveStreamInfo, RadioStation};
+use crate::radio::{
+    LiveRadioFeed, LiveStreamInfo, RadioRecordSettings, RadioRecordStatus, RadioRecorder,
+    RadioStation,
+};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::source::SeekError;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
@@ -41,7 +44,12 @@ impl PlaybackState {
     }
 }
 
+const FADE_CMD_OUT: u8 = 0;
+const FADE_CMD_IN: u8 = 1;
+const FADE_CMD_RESET_IN: u8 = 2;
+
 /// Wraps any rodio audio `Source` to apply our live 10-band Graphic EQ,
+/// ReplayGain, clickless 25 ms soft fade, fractional playback speed (`0.5x..=2.0x`),
 /// stereo balance, master volume, feed the FFT visualizer tap, and emit a
 /// lock-free heartbeat so disconnected audio devices are detected immediately.
 struct WinampDspSource<S>
@@ -52,6 +60,9 @@ where
     params: Arc<SharedDspParams>,
     tap: Arc<AudioTap>,
     heartbeat: Arc<AtomicU64>,
+    fade_cmd: Arc<AtomicU8>,
+    source_frames_pos: Arc<AtomicU64>,
+    is_live_stream: bool,
     eq: GraphicEqBank,
     channels: usize,
     sample_rate: u32,
@@ -59,6 +70,16 @@ where
     mono_accum: f32,
     tap_batch: [f32; 64],
     tap_count: usize,
+    // Soft fade (~25 ms linear envelope)
+    fade_gain: f32,
+    fade_step: f32,
+    // Fractional linear-interpolation resampler for playback speed != 1.0x
+    prev_frame: [f32; 8],
+    curr_frame: [f32; 8],
+    out_frame: [f32; 8],
+    resample_phase: f64,
+    has_frames: bool,
+    frames_consumed_local: u64,
 }
 
 impl<S> WinampDspSource<S>
@@ -70,16 +91,23 @@ where
         params: Arc<SharedDspParams>,
         tap: Arc<AudioTap>,
         heartbeat: Arc<AtomicU64>,
+        fade_cmd: Arc<AtomicU8>,
+        source_frames_pos: Arc<AtomicU64>,
+        is_live_stream: bool,
     ) -> Self {
-        let channels = inner.channels().max(1) as usize;
+        let channels = (inner.channels().max(1) as usize).min(8);
         let sample_rate = inner.sample_rate().max(8000);
         let mut eq = GraphicEqBank::new(sample_rate);
         eq.sync_from(&params);
+        let fade_frames = (sample_rate as f32 * 0.025).max(1.0);
         Self {
             inner,
             params,
             tap,
             heartbeat,
+            fade_cmd,
+            source_frames_pos,
+            is_live_stream,
             eq,
             channels,
             sample_rate,
@@ -87,7 +115,80 @@ where
             mono_accum: 0.0,
             tap_batch: [0.0; 64],
             tap_count: 0,
+            fade_gain: 0.0,
+            fade_step: 1.0 / fade_frames,
+            prev_frame: [0.0; 8],
+            curr_frame: [0.0; 8],
+            out_frame: [0.0; 8],
+            resample_phase: 0.0,
+            has_frames: false,
+            frames_consumed_local: 0,
         }
+    }
+
+    #[inline]
+    fn read_inner_frame(&mut self, dst: &mut [f32; 8]) -> bool {
+        for slot in dst.iter_mut().take(self.channels) {
+            let Some(raw) = self.inner.next() else {
+                return false;
+            };
+            *slot = raw as f32 / 32768.0;
+        }
+        self.frames_consumed_local += 1;
+        true
+    }
+
+    /// Produces the next output frame into `self.out_frame` at `self.sample_rate`,
+    /// applying fractional speed resampling for local files when `speed != 1.0`.
+    #[inline]
+    fn produce_next_frame(&mut self) -> bool {
+        let speed = if self.is_live_stream {
+            1.0
+        } else {
+            self.params.speed()
+        };
+
+        if (speed - 1.0).abs() < 0.001 && !self.has_frames {
+            let mut tmp = [0.0f32; 8];
+            if !self.read_inner_frame(&mut tmp) {
+                return false;
+            }
+            self.out_frame = tmp;
+            return true;
+        }
+
+        if !self.has_frames {
+            let mut first = [0.0f32; 8];
+            if !self.read_inner_frame(&mut first) {
+                return false;
+            }
+            let mut second = first;
+            let _ = self.read_inner_frame(&mut second);
+            self.prev_frame = first;
+            self.curr_frame = second;
+            self.resample_phase = 0.0;
+            self.has_frames = true;
+            self.out_frame = first;
+            return true;
+        }
+
+        self.resample_phase += f64::from(speed);
+        while self.resample_phase >= 1.0 {
+            self.prev_frame = self.curr_frame;
+            let mut next_f = [0.0f32; 8];
+            if !self.read_inner_frame(&mut next_f) {
+                return false;
+            }
+            self.curr_frame = next_f;
+            self.resample_phase -= 1.0;
+        }
+
+        let frac = self.resample_phase as f32;
+        for c in 0..self.channels {
+            self.out_frame[c] =
+                self.prev_frame[c] + (self.curr_frame[c] - self.prev_frame[c]) * frac;
+        }
+        true
     }
 }
 
@@ -99,16 +200,41 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let raw = self.inner.next()?;
         let ch = self.channel_idx;
         if ch == 0 {
+            if !self.produce_next_frame() {
+                return None;
+            }
             self.eq.sync_from(&self.params);
+
+            // Advance clickless ~25 ms soft fade envelope once per audio frame
+            let cmd = self.fade_cmd.load(Ordering::Relaxed);
+            if cmd == FADE_CMD_RESET_IN {
+                self.fade_gain = 0.0;
+                self.fade_cmd.store(FADE_CMD_IN, Ordering::Relaxed);
+            }
+            if cmd == FADE_CMD_OUT {
+                self.fade_gain = (self.fade_gain - self.fade_step).max(0.0);
+            } else if self.fade_gain < 1.0 {
+                self.fade_gain = (self.fade_gain + self.fade_step).min(1.0);
+            }
         }
 
-        let normalized = raw as f32 / 32768.0;
-        let eq_out = self.eq.process_sample(normalized, ch);
+        let normalized = self.out_frame[ch];
+        let rg = if self.is_live_stream {
+            1.0
+        } else {
+            self.params.effective_replay_gain_linear()
+        };
+        let gained = normalized * rg;
+        let eq_out = self.eq.process_sample(gained, ch);
+        let limited = if !self.params.eq_enabled() && eq_out.abs() > 0.92 {
+            eq_out.tanh()
+        } else {
+            eq_out
+        };
 
-        self.mono_accum += eq_out;
+        self.mono_accum += limited;
         self.channel_idx += 1;
         if self.channel_idx >= self.channels {
             self.channel_idx = 0;
@@ -119,6 +245,8 @@ where
             if self.tap_count >= self.tap_batch.len() {
                 self.tap.push_batch(&self.tap_batch, self.sample_rate);
                 self.heartbeat.fetch_add(1, Ordering::Relaxed);
+                self.source_frames_pos
+                    .store(self.frames_consumed_local, Ordering::Relaxed);
                 self.tap_count = 0;
             }
         }
@@ -137,7 +265,7 @@ where
             1.0
         };
 
-        Some((eq_out * vol * pan_gain).clamp(-1.0, 1.0))
+        Some((limited * vol * pan_gain * self.fade_gain).clamp(-1.0, 1.0))
     }
 }
 
@@ -150,11 +278,11 @@ where
     }
 
     fn channels(&self) -> u16 {
-        self.inner.channels()
+        self.channels as u16
     }
 
     fn sample_rate(&self) -> u32 {
-        self.inner.sample_rate()
+        self.sample_rate
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -168,6 +296,12 @@ where
             self.channel_idx = 0;
             self.mono_accum = 0.0;
             self.tap_count = 0;
+            self.fade_gain = 0.0;
+            self.has_frames = false;
+            self.resample_phase = 0.0;
+            let frame_pos = (pos.as_secs_f64() * f64::from(self.sample_rate)).round() as u64;
+            self.frames_consumed_local = frame_pos;
+            self.source_frames_pos.store(frame_pos, Ordering::Relaxed);
         }
         res
     }
@@ -208,10 +342,9 @@ enum AudioCmd {
         start_pos: Duration,
         start_paused: bool,
     },
-    PlayStream {
-        url: String,
-        info: Arc<Mutex<LiveStreamInfo>>,
-        stop_flag: Arc<AtomicBool>,
+    AttachFeed {
+        feed: Arc<LiveRadioFeed>,
+        start_paused: bool,
     },
     Pause,
     Resume,
@@ -266,7 +399,10 @@ fn spawn_audio_worker(
         let mut stream_opt: Option<OutputStream> = None;
         let mut handle_opt: Option<OutputStreamHandle> = None;
         let mut sink_opt: Option<Sink> = None;
-        let mut current_stream_stop: Option<Arc<AtomicBool>> = None;
+        let mut current_consumer_stop: Option<Arc<AtomicBool>> = None;
+        let mut current_fade_cmd: Option<Arc<AtomicU8>> = None;
+        let mut current_frames_pos: Option<Arc<AtomicU64>> = None;
+        let mut current_sample_rate: u32 = 44100;
 
         match open_output_stream(device_name.as_deref()) {
             Ok((stream, handle)) => {
@@ -301,8 +437,8 @@ fn spawn_audio_worker(
                         }
                     }
 
-                    // Stop any previous sink or stream cleanly
-                    if let Some(flag) = current_stream_stop.take() {
+                    // Stop any previous sink or consumer cleanly
+                    if let Some(flag) = current_consumer_stop.take() {
                         flag.store(true, Ordering::Release);
                     }
                     if let Some(old) = sink_opt.take() {
@@ -348,11 +484,19 @@ fn spawn_audio_worker(
                         }
                     };
 
+                    let sr = decoder.sample_rate().max(8000);
+                    let fade_cmd = Arc::new(AtomicU8::new(FADE_CMD_RESET_IN));
+                    let start_frames =
+                        (start_pos.as_secs_f64() * f64::from(sr)).round() as u64;
+                    let frames_pos = Arc::new(AtomicU64::new(start_frames));
                     let source = WinampDspSource::new(
                         decoder,
                         Arc::clone(&dsp),
                         Arc::clone(&tap),
                         Arc::clone(&shared_bg.heartbeat),
+                        Arc::clone(&fade_cmd),
+                        Arc::clone(&frames_pos),
+                        false,
                     );
                     sink.append(source);
                     if start_pos > Duration::ZERO {
@@ -373,17 +517,16 @@ fn spawn_audio_worker(
                         .pos_ms
                         .store(start_pos.as_millis() as u64, Ordering::Release);
                     shared_bg.set_error(None);
+                    current_fade_cmd = Some(fade_cmd);
+                    current_frames_pos = Some(frames_pos);
+                    current_sample_rate = sr;
                     sink_opt = Some(sink);
                 }
-                Ok(AudioCmd::PlayStream {
-                    url,
-                    info,
-                    stop_flag,
-                }) => {
-                    if stop_flag.load(Ordering::Acquire) {
+                Ok(AudioCmd::AttachFeed { feed, start_paused }) => {
+                    if feed.is_stopped() {
                         continue;
                     }
-                    if let Some(flag) = current_stream_stop.take() {
+                    if let Some(flag) = current_consumer_stop.take() {
                         flag.store(true, Ordering::Release);
                     }
                     if let Some(old) = sink_opt.take() {
@@ -393,7 +536,9 @@ fn spawn_audio_worker(
                     shared_bg.finished.store(false, Ordering::Release);
                     shared_bg.is_stream.store(true, Ordering::Release);
                     shared_bg.buffering.store(true, Ordering::Release);
-                    current_stream_stop = Some(Arc::clone(&stop_flag));
+
+                    let consumer_stop = Arc::new(AtomicBool::new(false));
+                    current_consumer_stop = Some(Arc::clone(&consumer_stop));
 
                     if handle_opt.is_none() {
                         match open_output_stream(device_name.as_deref()) {
@@ -407,34 +552,26 @@ fn spawn_audio_worker(
                                 shared_bg
                                     .state
                                     .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
-                                if let Ok(mut g) = info.lock() {
-                                    g.buffering = false;
-                                }
                                 continue;
                             }
                         }
                     }
 
-                    let stream_src =
-                        match open_live_stream_source(&url, Arc::clone(&info), Arc::clone(&stop_flag))
-                        {
-                            Ok(s) => s,
-                            Err(e) => {
-                                if !stop_flag.load(Ordering::Acquire) {
-                                    shared_bg.set_error(Some(e));
-                                    shared_bg.buffering.store(false, Ordering::Release);
-                                    shared_bg
-                                        .state
-                                        .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
-                                }
-                                if let Ok(mut g) = info.lock() {
-                                    g.buffering = false;
-                                }
-                                continue;
+                    let stream_src = match feed.attach_output(Arc::clone(&consumer_stop)) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if !feed.is_stopped() && !consumer_stop.load(Ordering::Acquire) {
+                                shared_bg.set_error(Some(e));
+                                shared_bg.buffering.store(false, Ordering::Release);
+                                shared_bg
+                                    .state
+                                    .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
                             }
-                        };
+                            continue;
+                        }
+                    };
 
-                    if stop_flag.load(Ordering::Acquire) {
+                    if feed.is_stopped() || consumer_stop.load(Ordering::Acquire) {
                         continue;
                     }
 
@@ -454,24 +591,43 @@ fn spawn_audio_worker(
                         }
                     };
 
+                    let sr = stream_src.sample_rate().max(8000);
+                    let fade_cmd = Arc::new(AtomicU8::new(FADE_CMD_RESET_IN));
+                    let frames_pos = Arc::new(AtomicU64::new(0));
                     let source = WinampDspSource::new(
                         stream_src,
                         Arc::clone(&dsp),
                         Arc::clone(&tap),
                         Arc::clone(&shared_bg.heartbeat),
+                        Arc::clone(&fade_cmd),
+                        Arc::clone(&frames_pos),
+                        true,
                     );
                     sink.append(source);
-                    sink.play();
-                    shared_bg.pos_ms.store(0, Ordering::Release);
+                    if start_paused {
+                        sink.pause();
+                        shared_bg
+                            .state
+                            .store(PlaybackState::Paused.to_u8(), Ordering::Release);
+                    } else {
+                        sink.play();
+                        shared_bg
+                            .state
+                            .store(PlaybackState::Playing.to_u8(), Ordering::Release);
+                    }
                     shared_bg.buffering.store(false, Ordering::Release);
-                    shared_bg
-                        .state
-                        .store(PlaybackState::Playing.to_u8(), Ordering::Release);
                     shared_bg.set_error(None);
+                    current_fade_cmd = Some(fade_cmd);
+                    current_frames_pos = Some(frames_pos);
+                    current_sample_rate = sr;
                     sink_opt = Some(sink);
                 }
                 Ok(AudioCmd::Pause) => {
                     if let Some(sink) = &sink_opt {
+                        if let Some(fc) = &current_fade_cmd {
+                            fc.store(FADE_CMD_OUT, Ordering::Relaxed);
+                            std::thread::sleep(Duration::from_millis(28));
+                        }
                         sink.pause();
                         shared_bg
                             .state
@@ -480,6 +636,9 @@ fn spawn_audio_worker(
                 }
                 Ok(AudioCmd::Resume) => {
                     if let Some(sink) = &sink_opt {
+                        if let Some(fc) = &current_fade_cmd {
+                            fc.store(FADE_CMD_RESET_IN, Ordering::Relaxed);
+                        }
                         sink.play();
                         shared_bg
                             .state
@@ -487,9 +646,14 @@ fn spawn_audio_worker(
                     }
                 }
                 Ok(AudioCmd::Stop) => {
-                    if let Some(flag) = current_stream_stop.take() {
+                    if let Some(flag) = current_consumer_stop.take() {
                         flag.store(true, Ordering::Release);
                     }
+                    if let Some(fc) = current_fade_cmd.take() {
+                        fc.store(FADE_CMD_OUT, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(26));
+                    }
+                    current_frames_pos = None;
                     if let Some(sink) = sink_opt.take() {
                         sink.stop();
                     }
@@ -506,14 +670,19 @@ fn spawn_audio_worker(
                         if let Err(e) = sink.try_seek(pos) {
                             shared_bg.set_error(Some(format!("Seek failed: {e}")));
                         } else {
-                            shared_bg
-                                .pos_ms
-                                .store(pos.as_millis() as u64, Ordering::Release);
+                            let ms = pos.as_millis() as u64;
+                            shared_bg.pos_ms.store(ms, Ordering::Release);
+                            if let Some(fp) = &current_frames_pos {
+                                let frame_pos = (pos.as_secs_f64()
+                                    * f64::from(current_sample_rate.max(8000)))
+                                .round() as u64;
+                                fp.store(frame_pos, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
                 Ok(AudioCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(flag) = current_stream_stop.take() {
+                    if let Some(flag) = current_consumer_stop.take() {
                         flag.store(true, Ordering::Release);
                     }
                     if let Some(sink) = sink_opt.take() {
@@ -541,6 +710,10 @@ fn spawn_audio_worker(
                         shared_bg
                             .state
                             .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
+                    } else if let Some(fp) = &current_frames_pos {
+                        let frames = fp.load(Ordering::Relaxed);
+                        let ms = (frames * 1000) / u64::from(current_sample_rate.max(8000));
+                        shared_bg.pos_ms.store(ms, Ordering::Relaxed);
                     } else {
                         shared_bg
                             .pos_ms
@@ -563,8 +736,9 @@ pub struct AudioEngine {
     selected_device: Option<String>,
     current_path: Option<PathBuf>,
     current_stream_station: Option<RadioStation>,
-    active_stream_stop: Option<Arc<AtomicBool>>,
+    active_radio_feed: Option<Arc<LiveRadioFeed>>,
     live_info: Option<Arc<Mutex<LiveStreamInfo>>>,
+    recorder: Arc<Mutex<RadioRecorder>>,
     was_buffering: bool,
     last_heartbeat: u64,
     last_heartbeat_at: Instant,
@@ -590,8 +764,9 @@ impl AudioEngine {
             selected_device: device_name,
             current_path: None,
             current_stream_station: None,
-            active_stream_stop: None,
+            active_radio_feed: None,
             live_info: None,
+            recorder: Arc::new(Mutex::new(RadioRecorder::new())),
             was_buffering: false,
             last_heartbeat: 0,
             last_heartbeat_at: now,
@@ -602,15 +777,16 @@ impl AudioEngine {
     }
 
     fn cancel_active_stream(&mut self) {
-        if let Some(flag) = self.active_stream_stop.take() {
-            flag.store(true, Ordering::Release);
+        if let Some(feed) = self.active_radio_feed.take() {
+            feed.stop();
         }
     }
 
     fn respawn_worker(&mut self, device_name: Option<String>) {
-        // Signal old worker to shut down asynchronously and immediately detach it —
+        // Signal old output worker to shut down asynchronously and immediately detach it —
         // even if WASAPI blocks tearing down a disconnected device, the UI never freezes!
-        self.cancel_active_stream();
+        // Note: `active_radio_feed` (HTTP stream + RadioRecorder) is intentionally NOT touched
+        // here so output device switches never interrupt or split an active recording.
         let _ = self.tx.send(AudioCmd::Shutdown);
         self.tap.clear();
         let (tx, shared) = spawn_audio_worker(
@@ -627,9 +803,45 @@ impl AudioEngine {
         self.play_started_at = Instant::now();
     }
 
+    fn attach_active_feed(&mut self, feed: Arc<LiveRadioFeed>, start_paused: bool) {
+        self.was_buffering = true;
+        self.last_heartbeat = self.shared.heartbeat.load(Ordering::Relaxed);
+        self.last_heartbeat_at = Instant::now();
+        self.play_started_at = Instant::now();
+        let cmd = AudioCmd::AttachFeed {
+            feed: Arc::clone(&feed),
+            start_paused,
+        };
+        if self.tx.send(cmd).is_err() {
+            let dev = self.selected_device.clone();
+            self.respawn_worker(dev);
+            let _ = self.tx.send(AudioCmd::AttachFeed { feed, start_paused });
+        }
+        self.shared.is_stream.store(true, Ordering::Release);
+        self.shared.buffering.store(true, Ordering::Release);
+        self.shared.finished.store(false, Ordering::Release);
+        self.shared.state.store(
+            if start_paused {
+                PlaybackState::Paused.to_u8()
+            } else {
+                PlaybackState::Playing.to_u8()
+            },
+            Ordering::Release,
+        );
+    }
+
     pub fn set_output_device(&mut self, device_name: Option<String>) -> Result<(), String> {
+        let was_stream = self.is_live_stream();
+        let prev_state = self.state();
         self.recovery_attempted = false;
         self.respawn_worker(device_name);
+        if was_stream && prev_state != PlaybackState::Stopped {
+            if let Some(feed) = self.active_radio_feed.clone() {
+                if !feed.is_stopped() {
+                    self.attach_active_feed(feed, prev_state == PlaybackState::Paused);
+                }
+            }
+        }
         self.last_error = None;
         Ok(())
     }
@@ -649,6 +861,7 @@ impl AudioEngine {
         start_paused: bool,
     ) -> Result<(), String> {
         self.cancel_active_stream();
+        self.stop_recording();
         self.current_stream_station = None;
         self.live_info = None;
         self.was_buffering = false;
@@ -708,36 +921,15 @@ impl AudioEngine {
             homepage: station.homepage.clone(),
             buffering: true,
         }));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        self.live_info = Some(Arc::clone(&info));
-        self.active_stream_stop = Some(Arc::clone(&stop_flag));
-        self.was_buffering = true;
-        self.last_heartbeat = self.shared.heartbeat.load(Ordering::Relaxed);
-        self.last_heartbeat_at = Instant::now();
-        self.play_started_at = Instant::now();
-
-        let cmd = AudioCmd::PlayStream {
-            url: station.url.clone(),
-            info: Arc::clone(&info),
-            stop_flag: Arc::clone(&stop_flag),
-        };
-        if self.tx.send(cmd).is_err() {
-            let dev = self.selected_device.clone();
-            self.respawn_worker(dev);
-            self.active_stream_stop = Some(Arc::clone(&stop_flag));
-            let _ = self.tx.send(AudioCmd::PlayStream {
-                url: station.url.clone(),
-                info,
-                stop_flag,
-            });
-        }
-        self.shared.is_stream.store(true, Ordering::Release);
-        self.shared.buffering.store(true, Ordering::Release);
-        self.shared.finished.store(false, Ordering::Release);
+        let feed = LiveRadioFeed::spawn(
+            station.url.clone(),
+            Arc::clone(&info),
+            Arc::clone(&self.recorder),
+        );
+        self.live_info = Some(info);
+        self.active_radio_feed = Some(Arc::clone(&feed));
         self.shared.pos_ms.store(0, Ordering::Release);
-        self.shared
-            .state
-            .store(PlaybackState::Playing.to_u8(), Ordering::Release);
+        self.attach_active_feed(feed, false);
         self.last_error = None;
         Ok(())
     }
@@ -754,6 +946,38 @@ impl AudioEngine {
         self.live_info
             .as_ref()
             .and_then(|arc| arc.lock().ok().map(|g| g.clone()))
+    }
+
+    pub fn start_recording(&self, settings: RadioRecordSettings) {
+        if let Ok(mut rec) = self.recorder.lock() {
+            rec.start(settings);
+        }
+    }
+
+    pub fn update_recording_settings(&self, settings: RadioRecordSettings) {
+        if let Ok(mut rec) = self.recorder.lock() {
+            rec.update_settings(settings);
+        }
+    }
+
+    pub fn stop_recording(&self) {
+        if let Ok(mut rec) = self.recorder.lock() {
+            rec.stop();
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recorder
+            .lock()
+            .map(|r| r.is_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn recording_status(&self) -> RadioRecordStatus {
+        self.recorder
+            .lock()
+            .map(|r| r.status())
+            .unwrap_or_default()
     }
 
     pub fn pause(&mut self) {
@@ -779,6 +1003,7 @@ impl AudioEngine {
 
     pub fn stop(&mut self) {
         self.cancel_active_stream();
+        self.stop_recording();
         self.shared
             .state
             .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
@@ -853,7 +1078,18 @@ impl AudioEngine {
             let resume_pos = self.position();
             if !self.recovery_attempted {
                 self.recovery_attempted = true;
-                if let Some(station) = self.current_stream_station.clone() {
+                if let Some(feed) = self.active_radio_feed.clone() {
+                    if !feed.is_stopped() {
+                        // Re-attach the SAME live radio feed on System Default without touching REC!
+                        self.respawn_worker(None);
+                        self.attach_active_feed(feed, false);
+                        self.recovery_attempted = true;
+                    } else if let Some(station) = self.current_stream_station.clone() {
+                        self.respawn_worker(None);
+                        let _ = self.play_stream(&station);
+                        self.recovery_attempted = true;
+                    }
+                } else if let Some(station) = self.current_stream_station.clone() {
                     self.respawn_worker(None);
                     let _ = self.play_stream(&station);
                     self.recovery_attempted = true;
@@ -896,6 +1132,106 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         // Non-blocking shutdown so closing NanoAmp never hangs on a dead audio device
         self.cancel_active_stream();
+        self.stop_recording();
         let _ = self.tx.send(AudioCmd::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ConstSource {
+        remaining: usize,
+        sample_rate: u32,
+        channels: u16,
+        val: i16,
+    }
+
+    impl Iterator for ConstSource {
+        type Item = i16;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            Some(self.val)
+        }
+    }
+
+    impl Source for ConstSource {
+        fn current_frame_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[test]
+    fn dsp_source_applies_soft_fade_replaygain_and_speed() {
+        let params = SharedDspParams::new(1.0, 0.0, false, 0.0, [0.0; 10]);
+        params.set_replay_gain_enabled(true);
+        params.set_replay_gain_db(-6.0206); // ~0.5x linear gain
+        let tap = AudioTap::new();
+        let hb = Arc::new(AtomicU64::new(0));
+        let fade_cmd = Arc::new(AtomicU8::new(FADE_CMD_RESET_IN));
+        let frames_pos = Arc::new(AtomicU64::new(0));
+
+        // 4000 mono frames at 40 kHz = 100 ms; 25 ms fade-in = 1000 frames
+        let src = ConstSource {
+            remaining: 4000,
+            sample_rate: 40_000,
+            channels: 1,
+            val: 16384, // 0.5 normalized
+        };
+        let mut dsp_src = WinampDspSource::new(
+            src,
+            Arc::clone(&params),
+            Arc::clone(&tap),
+            Arc::clone(&hb),
+            Arc::clone(&fade_cmd),
+            Arc::clone(&frames_pos),
+            false,
+        );
+        let out: Vec<f32> = (&mut dsp_src).collect();
+        assert_eq!(out.len(), 4000);
+        // First sample must be near zero (clickless fade-in)
+        assert!(out[0] < 0.01, "Expected soft fade-in start, got {}", out[0]);
+        // After 25 ms (frame 1500), should stabilize at 0.5 * 0.5 = 0.25
+        assert!(
+            (out[1500] - 0.25).abs() < 0.01,
+            "Expected ReplayGain -6dB steady output ~0.25, got {}",
+            out[1500]
+        );
+
+        // Speed 2.0x should produce ~half as many output frames (~2000)
+        params.set_speed(2.0);
+        let src2 = ConstSource {
+            remaining: 4000,
+            sample_rate: 40_000,
+            channels: 1,
+            val: 8192,
+        };
+        let dsp_fast = WinampDspSource::new(
+            src2,
+            Arc::clone(&params),
+            tap,
+            hb,
+            fade_cmd,
+            frames_pos,
+            false,
+        );
+        let fast_count = dsp_fast.count();
+        assert!(
+            (1995..=2005).contains(&fast_count),
+            "Expected ~2000 output frames at 2.0x speed, got {fast_count}"
+        );
     }
 }

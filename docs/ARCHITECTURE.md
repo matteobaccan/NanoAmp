@@ -14,10 +14,11 @@ src/
 ├── main.rs        # Native entry point, CLI path & --screenshot handling, embedded window icon
 ├── config.rs      # Persistent & portable JSON configuration (volume, EQ, favorites, custom radios, UI toggles)
 ├── i18n.rs        # Zero-dependency compile-time UI localization (10 languages + OS locale auto-detection)
-├── metadata.rs    # ID3v2, Lofty, C2PA (GEOB/JUMBF/CBOR), Suno/AI prompt & sidecar parser
-├── radio.rs       # Internet radio directory, GitHub sync, HTTP/HTTPS/ICY/PLS/HLS streamer & Symphonia source
-├── dsp.rs         # Lock-free atomic DSP bridge, 10-band RBJ biquad EQ, 1024-pt FFT analyzer
-├── audio.rs       # Isolated background audio worker thread, device switching & disconnect watchdog
+├── metadata.rs    # ID3v2/Lofty reader & tag editor, C2PA (GEOB/JUMBF/CBOR), Suno/AI prompt, ReplayGain & .lrc/SYLT parser
+├── radio.rs       # Radio directory, GitHub sync, decoupled LiveRadioFeed, lossless ±20s Auto-Split REC & ID3v2 tagger
+├── dsp.rs         # Lock-free atomic DSP bridge (EQ, ReplayGain, Speed), 10-band RBJ biquad EQ, 1024-pt FFT analyzer
+├── audio.rs       # Isolated background audio worker thread, soft fade, speed resampler, device switching & watchdog
+├── tray.rs        # Zero-dependency Win32 native System Tray icon, localized menu & red REC LED badge
 ├── win_drag.rs    # Multi-monitor mixed-DPI physical-pixel borderless window dragger
 └── ui/
     ├── theme.rs   # Theme palettes (NanoAmp hardware chrome & NanoAmp Classic Winamp 2.x) + opacity scaling
@@ -59,7 +60,7 @@ Isolated Audio Worker Thread: rodio::Sink -> cpal (WASAPI / CoreAudio / ALSA / P
 ## Internet Radio Streaming Pipeline
 - **Directory & Sync** (`src/radio.rs`): Embeds a deflate-compressed CC0 snapshot (`assets/recommended-radio-streams.m3u`, ~14 KB compressed in binary) from `deroverda/recommended-radio-streams` for instant offline startup, and fetches all 16 per-genre `.m3u` playlists in parallel on `↻ SYNC`, caching the result in `radio_directory.json` alongside `config.json`.
 - **Protocol Support**: Uses `ureq` with OS-native TLS (SChannel on Windows, Security.framework on macOS) and `rustls` with system root certificates on Linux (no OpenSSL or external DLLs), with automatic raw-TCP fallback for vintage SHOUTcast v1 `ICY 200 OK` servers, recursive `.pls` / `.m3u` resolution, and a pure-Rust HLS `.m3u8` segment streamer with MPEG-TS (`.ts`) audio elementary-stream extraction.
-- **ICY Metadata & Buffering**: `IcyStreamReader` strips inline metadata blocks every `icy-metaint` bytes and updates `LiveStreamInfo.now_playing` atomically, while `BufferedStreamReader` prefetches into a 256 KB ring buffer on a dedicated reader thread with instant cancellation via an `AtomicBool` flag when switching or stopping stations.
+- **Decoupled Streaming, ICY Metadata & Lossless Recording**: `IcyStreamReader` strips inline metadata blocks every `icy-metaint` bytes and updates `LiveStreamInfo.now_playing`, while `BufferedStreamReader` prefetches into a 256 KB ring buffer and `LiveRadioFeed` decodes PCM into a bounded ring buffer completely decoupled from the OS audio output sink (`LiveRadioOutputSource`). Switching output devices (`OUT:`) or recovering from Bluetooth/USB disconnects only re-attaches a fresh output consumer to the same `LiveRadioFeed` with zero HTTP reconnect and zero recording interruption. When `● REC` is active, `RadioRecorder` tees raw post-ICY/post-TS audio bytes losslessly (zero re-encoding) with frame-sync alignment, automatic ID3v2 tagging (`lofty`), `SingleFile` rotation (`MAX:`), and `ByTrack` smart splitting (`SPLIT: AUTO` bidirectional 40 s / `±20 s` rolling Symphonia RMS silence & crossfade valley analysis, or per-station `+Ns` audio-time delay based on MP3/ADTS frame headers).
 - **Disconnect Resilience** (`src/audio.rs`): `OutputStream` and `Sink` live exclusively on an isolated background worker thread so a stalled or unplugged USB/Bluetooth/HDMI device can never freeze the GUI; a sample-heartbeat watchdog automatically falls back to `System Default` and resumes playback.
 
 ## Metadata Scanning Strategy
