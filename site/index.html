@@ -31,7 +31,7 @@
       <a class="brand" href="#top" aria-label="NanoAmp Home">
         <img src="assets/icon-64.png" alt="NanoAmp Logo" class="brand-icon" width="28" height="28" />
         <span class="brand-name">NANOAMP</span>
-        <span class="led-pill led-green" id="version-badge">v0.1.0</span>
+        <span class="led-pill led-green" id="version-badge">v0.2.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Main navigation">
@@ -78,7 +78,7 @@
           <div class="hero-grid">
             <div class="hero-copy">
               <div class="badge-row">
-                <span class="chip chip-green" data-i18n="badge_mono">Single Mono-EXE (~7.8 MB)</span>
+                <span class="chip chip-green" data-i18n="badge_mono">Single Mono-EXE (~6.1 MB)</span>
                 <span class="chip chip-cyan" data-i18n="badge_deps">Zero External Dependencies</span>
                 <span class="chip chip-amber" data-i18n="badge_cpu">No Dedicated GPU Needed</span>
               </div>
@@ -111,8 +111,8 @@
                   <span class="lcd-play-indicator">▶ 01:42</span>
                   <div class="lcd-marquee-wrap">
                     <div class="lcd-marquee-track">
-                      <span>NANOAMP v0.1.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
-                      <span aria-hidden="true">NANOAMP v0.1.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
+                      <span>NANOAMP v0.2.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
+                      <span aria-hidden="true">NANOAMP v0.2.0 &nbsp;***&nbsp; PURE RUST MONO-EXE &nbsp;***&nbsp; 470+ LIVE RADIO STATIONS &nbsp;***&nbsp; 10-BAND GRAPHIC EQ &nbsp;***&nbsp; SUNO / UDIO / C2PA INSPECTOR &nbsp;***&nbsp; 10 LANGUAGES &nbsp;***&nbsp;&nbsp;</span>
                     </div>
                   </div>
                 </div>
@@ -154,7 +154,7 @@
     <section class="stats-section">
       <div class="container stats-grid">
         <div class="lcd-stat">
-          <div class="lcd-stat-val">~7.8 MB</div>
+          <div class="lcd-stat-val">~6.1 MB</div>
           <div class="lcd-stat-lbl" data-i18n="stat_exe">Single Mono-EXE · 0 External DLLs</div>
         </div>
         <div class="lcd-stat">
@@ -203,7 +203,7 @@
             <div class="card-badge chip-cyan">LIVE RADIO</div>
             <h3 data-i18n="f2_title">Built-In Internet Radio (RAD)</h3>
             <p data-i18n="f2_desc">
-              Pure-Rust HTTP/HTTPS (<code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>),
+              HTTP/HTTPS (OS-native TLS / <code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>),
               MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code>, and HLS <code>.m3u8</code>/<code>.ts</code> with live ICY song titles.
             </p>
           </article>
@@ -412,7 +412,7 @@ Luci blu nella notte che corre veloce...
             <span class="titlebar-stripes" aria-hidden="true"></span>
           </div>
           <p class="panel-note" data-i18n="langs_note">
-            Switch interface languages instantaneously at runtime with zero external translation files:
+            Automatically detects your OS language on first launch and switches instantaneously at runtime with zero external translation files:
           </p>
           <div class="lang-grid">
             <span class="lang-chip"><b>EN</b> English</span>
@@ -519,6 +519,6 @@ cargo build --release</pre>
     <img id="lightbox-img" src="" alt="NanoAmp enlarged screenshot" />
   </div>
 
-  <script src="script.js?v=2"></script>
+  <script src="script.js?v=3"></script>
 </body>
 </html>

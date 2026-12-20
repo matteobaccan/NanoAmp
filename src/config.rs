@@ -5,7 +5,6 @@
 
 use crate::i18n::Language;
 use crate::radio::RadioStation;
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -116,7 +115,7 @@ impl Default for AppConfig {
             show_remaining_time: false,
             show_lcd_time: true,
             opacity: 1.0,
-            language: Language::En,
+            language: Language::detect_system(),
             theme: Theme::NanoAmp,
             output_device: None,
             always_on_top: false,
@@ -149,6 +148,43 @@ impl AppConfig {
         h
     }
 
+    /// Standard OS user configuration directory (matching `directories::ProjectDirs::from("com", "nanoamp", "NanoAmp")`):
+    /// - Windows: `%APPDATA%\nanoamp\NanoAmp\config`
+    /// - macOS: `~/Library/Application Support/com.nanoamp.NanoAmp`
+    /// - Linux/Unix: `$XDG_CONFIG_HOME/nanoamp` or `~/.config/nanoamp`
+    fn os_config_dir() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            let roaming = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
+                })?;
+            Some(roaming.join("nanoamp").join("NanoAmp").join("config"))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            Some(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("com.nanoamp.NanoAmp"),
+            )
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+                let p = PathBuf::from(xdg);
+                if p.is_absolute() {
+                    return Some(p.join("nanoamp"));
+                }
+            }
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            Some(home.join(".config").join("nanoamp"))
+        }
+    }
+
     /// Portable-first configuration path:
     /// - If `nanoamp.json` or `.portable` exists next to the executable,
     ///   stores config right alongside `nanoamp.exe` (100% USB/portable).
@@ -164,8 +200,7 @@ impl AppConfig {
                 }
             }
         }
-        let dirs = ProjectDirs::from("com", "nanoamp", "NanoAmp")?;
-        Some(dirs.config_dir().to_path_buf())
+        Self::os_config_dir()
     }
 
     fn config_path() -> Option<PathBuf> {
@@ -178,8 +213,7 @@ impl AppConfig {
                 }
             }
         }
-        let dirs = ProjectDirs::from("com", "nanoamp", "NanoAmp")?;
-        Some(dirs.config_dir().join("config.json"))
+        Some(Self::os_config_dir()?.join("config.json"))
     }
 
     pub fn load() -> Self {

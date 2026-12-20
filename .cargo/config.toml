@@ -13,3 +13,27 @@ rustflags = [
     "-C", "link-arg=/OPT:REF",
     "-C", "link-arg=/OPT:ICF",
 ]
+
+# Garbage-collect unused sections and drop unneeded shared libraries on Linux.
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,--as-needed",
+]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,--as-needed",
+]
+
+# Dead-strip unreferenced code and data on macOS.
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-dead_strip",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-dead_strip",
+]

@@ -3,6 +3,7 @@
 // Author: by Matteo Baccan
 // License: MIT (see LICENSE file for details)
 
+use flate2::read::DeflateDecoder;
 use rodio::Source;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -10,6 +11,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -27,9 +30,10 @@ pub const RECOMMENDED_REPO_URL: &str = "https://github.com/deroverda/recommended
 pub const RECOMMENDED_RAW_BASE: &str =
     "https://raw.githubusercontent.com/deroverda/recommended-radio-streams/main/playlists/";
 
-pub const EMBEDDED_DIRECTORY_M3U: &str = include_str!("../assets/recommended-radio-streams.m3u");
+const EMBEDDED_DIRECTORY_M3U_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/recommended-radio-streams.m3u.deflate"));
 
-const USER_AGENT: &str = "NanoAmp/0.1 (Winamp-compatible)";
+const USER_AGENT: &str = concat!("NanoAmp/", env!("CARGO_PKG_VERSION"), " (Winamp-compatible)");
 
 const GENRE_PLAYLIST_FILES: &[(&str, &str)] = &[
     ("ambient-lo-fi-chill.m3u", "Ambient, Lo-Fi & Chill"),
@@ -98,12 +102,23 @@ pub struct LiveStreamInfo {
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    let builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(15))
         .user_agent(USER_AGENT)
-        .redirects(6)
-        .build()
+        .redirects(6);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let builder = {
+        static NATIVE_TLS: OnceLock<Option<Arc<ureq::native_tls::TlsConnector>>> = OnceLock::new();
+        let tls = NATIVE_TLS
+            .get_or_init(|| ureq::native_tls::TlsConnector::new().ok().map(Arc::new));
+        if let Some(connector) = tls {
+            builder.tls_connector(connector.clone())
+        } else {
+            builder
+        }
+    };
+    builder.build()
 }
 
 // ============================================================================
@@ -115,7 +130,10 @@ fn radio_cache_path() -> Option<PathBuf> {
 }
 
 pub fn load_embedded_directory() -> Vec<RadioStation> {
-    parse_radio_m3u(EMBEDDED_DIRECTORY_M3U, "Radio", false)
+    let mut decoder = DeflateDecoder::new(EMBEDDED_DIRECTORY_M3U_DEFLATE);
+    let mut m3u = String::new();
+    let _ = decoder.read_to_string(&mut m3u);
+    parse_radio_m3u(&m3u, "Radio", false)
 }
 
 pub fn load_cached_directory() -> Vec<RadioStation> {

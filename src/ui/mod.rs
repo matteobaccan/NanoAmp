@@ -23,15 +23,17 @@ use crate::radio::{
 use crate::win_drag::WindowDragger;
 use eframe::egui;
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key, Layout,
-    Margin, Order, Painter, Pos2, Rect, ResizeDirection, Response, RichText, Sense, Shape, Stroke,
-    TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel,
+    Align, Color32, ColorImage, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Key, Layout, Margin, Order, Painter, Pos2, Rect, ResizeDirection, Response,
+    RichText, Sense, Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
+    WindowLevel,
 };
+use flate2::read::DeflateDecoder;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptTab {
@@ -135,6 +137,39 @@ pub struct NanoAmpApp {
     vis_pending_click: Option<Instant>,
 }
 
+const FONT_UBUNTU_LIGHT_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/Ubuntu-Light.ttf.deflate"));
+const FONT_HACK_REGULAR_DEFLATE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/Hack-Regular.ttf.deflate"));
+
+fn inflate_font(deflated: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut dec = DeflateDecoder::new(deflated);
+    let _ = dec.read_to_end(&mut out);
+    out
+}
+
+fn install_compact_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    fonts.font_data.insert(
+        "Ubuntu-Light".to_owned(),
+        Arc::new(FontData::from_owned(inflate_font(FONT_UBUNTU_LIGHT_DEFLATE))),
+    );
+    fonts.font_data.insert(
+        "Hack".to_owned(),
+        Arc::new(FontData::from_owned(inflate_font(FONT_HACK_REGULAR_DEFLATE))),
+    );
+    fonts.families.insert(
+        FontFamily::Proportional,
+        vec!["Ubuntu-Light".to_owned(), "Hack".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Monospace,
+        vec!["Hack".to_owned(), "Ubuntu-Light".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+}
+
 impl NanoAmpApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -142,6 +177,7 @@ impl NanoAmpApp {
         initial_paths: Vec<PathBuf>,
         screenshot_out: Option<PathBuf>,
     ) -> Self {
+        install_compact_fonts(&cc.egui_ctx);
         ThemePalette::for_theme(config.theme)
             .with_opacity(config.opacity)
             .apply_to_ctx(&cc.egui_ctx);
@@ -357,16 +393,7 @@ impl NanoAmpApp {
                         audio_files.push(root);
                     }
                 } else if root.is_dir() {
-                    for entry in WalkDir::new(root)
-                        .follow_links(true)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                    {
-                        let p = entry.path();
-                        if p.is_file() && is_supported_audio_file(p) {
-                            audio_files.push(p.to_path_buf());
-                        }
-                    }
+                    collect_audio_files_recursive(&root, &mut audio_files, 0);
                 }
             }
             audio_files.sort();
@@ -1680,49 +1707,46 @@ impl NanoAmpApp {
                 .unwrap_or(Duration::ZERO);
             let state = self.audio.state();
 
-            // 2. Compact Halved LCD Display (Arrow+Time on top, Visualizer below) + Marquee + Cover Art
+            // 2. Compact Halved LCD Display (Digital Timer on top, Visualizer below) + Marquee + Cover Art
             ui.horizontal(|ui| {
                 lcd_box(ui, Vec2::new(112.0, 84.0), pal, |ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                         if self.config.show_lcd_time {
-                            ui.horizontal(|ui| {
-                                let (sym, sym_col) = match state {
-                                    PlaybackState::Playing => ("▶", pal.lcd_green),
-                                    PlaybackState::Paused => ("||", pal.lcd_amber),
-                                    PlaybackState::Stopped => ("■", pal.lcd_green_dim),
-                                };
-                                ui.label(RichText::new(sym).size(12.0).color(sym_col).strong());
-
-                                let shown_secs = if let Some(preview) = self.seeking_preview {
-                                    Duration::from_secs_f32(preview)
+                            let shown_secs = if let Some(preview) = self.seeking_preview {
+                                Duration::from_secs_f32(preview)
+                            } else {
+                                pos
+                            };
+                            let time_str =
+                                if self.config.show_remaining_time && duration > shown_secs {
+                                    format!("-{}", format_duration(duration - shown_secs))
                                 } else {
-                                    pos
+                                    format_duration(shown_secs)
                                 };
-                                let time_str =
-                                    if self.config.show_remaining_time && duration > shown_secs {
-                                        format!("-{}", format_duration(duration - shown_secs))
-                                    } else {
-                                        format_duration(shown_secs)
-                                    };
-                                let clock_resp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(time_str)
-                                            .font(FontId::new(16.0, FontFamily::Monospace))
-                                            .color(pal.lcd_green)
-                                            .strong(),
-                                    )
-                                    .sense(Sense::click()),
-                                );
-                                if clock_resp.on_hover_text(s.tip_clock).clicked() {
-                                    self.config.show_remaining_time =
-                                        !self.config.show_remaining_time;
-                                    self.mark_config_dirty();
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(102.0, 20.0),
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    let clock_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(time_str)
+                                                .font(FontId::new(16.0, FontFamily::Monospace))
+                                                .color(pal.lcd_green)
+                                                .strong(),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if clock_resp.on_hover_text(s.tip_clock).clicked() {
+                                        self.config.show_remaining_time =
+                                            !self.config.show_remaining_time;
+                                        self.mark_config_dirty();
+                                    }
+                                },
+                            );
                         }
 
-                        // Single-click cycles Spectrum/Oscilloscope/Off (debounced so double-click cleanly toggles arrow+time)
+                        // Single-click cycles Spectrum/Oscilloscope/Off (debounced so double-click cleanly toggles timer)
                         let vis_h = if self.config.show_lcd_time { 50.0 } else { 74.0 };
                         let vis_resp = self.draw_visualizer(ui, Vec2::new(102.0, vis_h), s, pal);
                         let vis_resp = vis_resp.on_hover_text(s.tip_visualizer);
@@ -4978,6 +5002,23 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+fn collect_audio_files_recursive(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_audio_files_recursive(&p, out, depth + 1);
+        } else if p.is_file() && is_supported_audio_file(&p) {
+            out.push(p);
+        }
     }
 }
 

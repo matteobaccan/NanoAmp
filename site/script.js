@@ -205,7 +205,7 @@
       nav_ai: "AI & C2PA",
       nav_shortcuts: "Shortcuts",
       nav_download: "Download",
-      badge_mono: "Single Mono-EXE (~7.8 MB)",
+      badge_mono: "Single Mono-EXE (~6.1 MB)",
       badge_deps: "Zero External Dependencies",
       badge_cpu: "No Dedicated GPU Needed",
       hero_title:
@@ -231,7 +231,7 @@
         "Statically linked native binary — no FFmpeg, no VLC, no Electron, no WebView2, no VC++ runtime DLLs. Drop an empty <code>.portable</code> file next to <code>nanoamp.exe</code> to run 100% from a USB stick.",
       f2_title: "Built-In Internet Radio (RAD)",
       f2_desc:
-        "Pure-Rust HTTP/HTTPS (<code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>), MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code>, and HLS <code>.m3u8</code>/<code>.ts</code> with live ICY song titles.",
+        "HTTP/HTTPS (OS-native TLS / <code>rustls</code>) streaming for Icecast, SHOUTcast (including legacy <code>ICY 200 OK</code>), MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code>, and HLS <code>.m3u8</code>/<code>.ts</code> with live ICY song titles.",
       f3_title: "Suno, Udio & C2PA Inspector",
       f3_desc:
         "Inspects prompts, <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, highlighted lyrics, embedded cover art, <code>WOAS</code> Suno links, sidecar <code>.json</code>/<code>.txt</code>, and pure-Rust C2PA manifests.",
@@ -281,7 +281,7 @@
       sc_panels: "Toggle EQ / AI / Playlist",
       langs_title: "10 BUILT-IN LANGUAGES & FORMATS",
       langs_note:
-        "Switch interface languages instantaneously at runtime with zero external translation files:",
+        "Automatically detects your OS language on first launch and switches instantaneously at runtime with zero external translation files:",
       formats_title: "SUPPORTED AUDIO & STREAM FORMATS",
       dl_titlebar: "GET NANOAMP // WINDOWS · MACOS · LINUX",
       dl_heading: "Ready in Seconds",
@@ -298,7 +298,7 @@
       nav_ai: "AI & C2PA",
       nav_shortcuts: "Scorciatoie",
       nav_download: "Download",
-      badge_mono: "Mono-EXE Singolo (~7,8 MB)",
+      badge_mono: "Mono-EXE Singolo (~6,1 MB)",
       badge_deps: "Zero Dipendenze Esterne",
       badge_cpu: "Nessuna GPU Dedicata",
       hero_title:
@@ -324,7 +324,7 @@
         "Binario nativo linkato staticamente — niente FFmpeg, VLC, Electron, WebView2 o DLL runtime. Crea un file vuoto <code>.portable</code> accanto a <code>nanoamp.exe</code> per usarlo al 100% da chiavetta USB.",
       f2_title: "Radio Streaming Integrata (RAD)",
       f2_desc:
-        "Streaming pure Rust HTTP/HTTPS (<code>rustls</code>) per Icecast, SHOUTcast (inclusi <code>ICY 200 OK</code>), MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code> e HLS <code>.m3u8</code>/<code>.ts</code> con titoli ICY in diretta.",
+        "Streaming HTTP/HTTPS (TLS nativo OS / <code>rustls</code>) per Icecast, SHOUTcast (inclusi <code>ICY 200 OK</code>), MP3, AAC/ADTS, OGG, FLAC, <code>.pls</code>, <code>.m3u</code> e HLS <code>.m3u8</code>/<code>.ts</code> con titoli ICY in diretta.",
       f3_title: "Ispettore Suno, Udio & C2PA",
       f3_desc:
         "Estrae prompt, <code>[Style]</code>, <code>[Production]</code>, <code>[Negative tags]</code>, testi evidenziati, copertine, link Suno <code>WOAS</code>, sidecar <code>.json</code>/<code>.txt</code> e manifesti C2PA in pure Rust.",
@@ -374,7 +374,7 @@
       sc_panels: "Mostra/Nascondi EQ / AI / PL",
       langs_title: "10 LINGUE INTEGRATE & FORMATI",
       langs_note:
-        "Cambia lingua dell'interfaccia istantaneamente a runtime senza file di traduzione esterni:",
+        "Rileva automaticamente la lingua del sistema operativo al primo avvio e cambia lingua istantaneamente a runtime senza file di traduzione esterni:",
       formats_title: "FORMATI AUDIO & STREAM SUPPORTATI",
       dl_titlebar: "OTTIENI NANOAMP // WINDOWS · MACOS · LINUX",
       dl_heading: "Pronto in Pochi Secondi",

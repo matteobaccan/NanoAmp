@@ -21,11 +21,107 @@ pub enum Language {
 
 impl Default for Language {
     fn default() -> Self {
-        Self::En
+        Self::detect_system()
     }
 }
 
 impl Language {
+    /// Parses a POSIX or BCP-47 locale tag (e.g. `"it_IT.UTF-8"`, `"pt-BR"`, `"de"`)
+    /// into a supported UI `Language`. Returns `None` for `"C"`, `"POSIX"`, or
+    /// unsupported languages.
+    pub fn from_locale_tag(tag: &str) -> Option<Self> {
+        let trimmed = tag.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let primary = trimmed
+            .split(['.', '@', '_', '-', ' '])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "en" => Some(Language::En),
+            "it" => Some(Language::It),
+            "es" => Some(Language::Es),
+            "fr" => Some(Language::Fr),
+            "de" => Some(Language::De),
+            "pt" => Some(Language::Pt),
+            "nl" => Some(Language::Nl),
+            "pl" => Some(Language::Pl),
+            "tr" => Some(Language::Tr),
+            "ru" => Some(Language::Ru),
+            _ => None,
+        }
+    }
+
+    /// Detects the OS UI language on first launch (before the user saves a choice
+    /// in `config.json`), falling back to `Language::En` if unsupported.
+    pub fn detect_system() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            let primary_lang_id = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+            let mapped = match primary_lang_id {
+                0x09 => Some(Language::En),
+                0x10 => Some(Language::It),
+                0x0A => Some(Language::Es),
+                0x0C => Some(Language::Fr),
+                0x07 => Some(Language::De),
+                0x16 => Some(Language::Pt),
+                0x13 => Some(Language::Nl),
+                0x15 => Some(Language::Pl),
+                0x1F => Some(Language::Tr),
+                0x19 => Some(Language::Ru),
+                _ => None,
+            };
+            if let Some(lang) = mapped {
+                return lang;
+            }
+        }
+
+        // Standard POSIX locale env vars (Linux/Unix, plus fallback on macOS/Windows)
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                if let Some(lang) = Self::from_locale_tag(&val) {
+                    return lang;
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("LANGUAGE") {
+            for part in val.split(':') {
+                if let Some(lang) = Self::from_locale_tag(part) {
+                    return lang;
+                }
+            }
+        }
+
+        // macOS GUI apps launched from Finder often don't set LANG; query AppleLanguages
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        let cleaned = line.trim().trim_end_matches(',').trim_matches('"');
+                        if cleaned.is_empty() || cleaned == "(" || cleaned == ")" {
+                            continue;
+                        }
+                        if let Some(lang) = Self::from_locale_tag(cleaned) {
+                            return lang;
+                        }
+                    }
+                }
+            }
+        }
+
+        Language::En
+    }
     pub const ALL: &'static [Language] = &[
         Language::En,
         Language::It,
@@ -1081,5 +1177,24 @@ mod tests {
             assert!(!s.pl_title.is_empty());
             assert!(!s.search_hint.is_empty());
         }
+    }
+
+    #[test]
+    fn parses_os_locale_tags_to_supported_languages() {
+        assert_eq!(Language::from_locale_tag("it_IT.UTF-8"), Some(Language::It));
+        assert_eq!(Language::from_locale_tag("it-IT"), Some(Language::It));
+        assert_eq!(Language::from_locale_tag("en-US"), Some(Language::En));
+        assert_eq!(Language::from_locale_tag("es_MX.UTF-8"), Some(Language::Es));
+        assert_eq!(Language::from_locale_tag("fr-CA"), Some(Language::Fr));
+        assert_eq!(Language::from_locale_tag("de_DE@euro"), Some(Language::De));
+        assert_eq!(Language::from_locale_tag("pt-BR"), Some(Language::Pt));
+        assert_eq!(Language::from_locale_tag("nl_NL"), Some(Language::Nl));
+        assert_eq!(Language::from_locale_tag("pl_PL.UTF-8"), Some(Language::Pl));
+        assert_eq!(Language::from_locale_tag("tr-TR"), Some(Language::Tr));
+        assert_eq!(Language::from_locale_tag("ru_RU.UTF-8"), Some(Language::Ru));
+        assert_eq!(Language::from_locale_tag("C"), None);
+        assert_eq!(Language::from_locale_tag("POSIX"), None);
+        assert_eq!(Language::from_locale_tag("ja_JP.UTF-8"), None);
+        assert!(Language::ALL.contains(&Language::detect_system()));
     }
 }

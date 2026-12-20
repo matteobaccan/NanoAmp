@@ -1,6 +1,6 @@
 [package]
 name = "nanoamp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.100.1"
 description = "Lightweight cross-platform Winamp-style audio & Internet radio player in Rust with AI prompt (Suno/Udio), C2PA provenance, 10-band EQ, 10-language UI, and ID3 tag inspector"
@@ -11,21 +11,33 @@ keywords = ["mp3", "winamp", "audio-player", "internet-radio", "suno"]
 categories = ["multimedia::audio", "gui"]
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland"] }
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-flac", "symphonia-wav", "symphonia-vorbis", "symphonia-aac", "symphonia-isomp4"] }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "ogg", "vorbis", "flac", "wav", "isomp4"] }
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
 lofty = "0.22"
-id3 = "1.16"
-ciborium = "0.2"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-rfd = "0.15"
-walkdir = "2.5"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-directories = "6.0"
 open = "5.3"
-rustfft = "6.2"
+# Compile-time strip all logging/tracing calls and format strings in release builds.
+log = { version = "0.4", features = ["release_max_level_off"] }
+tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.15", default-features = false }
+
+[build-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = "z"

@@ -3,21 +3,52 @@
 // Author: by Matteo Baccan
 // License: MIT (see LICENSE file for details)
 
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/nanoamp.rc");
     println!("cargo:rerun-if-changed=assets/nanoamp.ico");
+    println!("cargo:rerun-if-changed=assets/recommended-radio-streams.m3u");
+    println!("cargo:rerun-if-changed=assets/fonts/Ubuntu-Light.ttf");
+    println!("cargo:rerun-if-changed=assets/fonts/Hack-Regular.ttf");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("MANIFEST_DIR not set"));
+
+    // Compress bundled static assets (CC0 radio directory + subsetted UI fonts) with raw deflate
+    // so the binary stays tiny while keeping readable/standard source files in the repository.
+    for (rel_src, out_name) in [
+        (
+            "assets/recommended-radio-streams.m3u",
+            "recommended-radio-streams.m3u.deflate",
+        ),
+        ("assets/fonts/Ubuntu-Light.ttf", "Ubuntu-Light.ttf.deflate"),
+        ("assets/fonts/Hack-Regular.ttf", "Hack-Regular.ttf.deflate"),
+    ] {
+        let src_path = manifest_dir.join(rel_src);
+        let raw = std::fs::read(&src_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", src_path.display()));
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        encoder
+            .write_all(&raw)
+            .unwrap_or_else(|e| panic!("failed to deflate {rel_src}: {e}"));
+        let deflated = encoder
+            .finish()
+            .unwrap_or_else(|e| panic!("failed to finish deflate for {rel_src}: {e}"));
+        std::fs::write(out_dir.join(out_name), &deflated)
+            .unwrap_or_else(|e| panic!("failed to write {out_name}: {e}"));
+    }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("MANIFEST_DIR not set"));
     let rc_file = manifest_dir.join("assets").join("nanoamp.rc");
     let res_file = out_dir.join("nanoamp.res");
 

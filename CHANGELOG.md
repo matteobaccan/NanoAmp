@@ -2,6 +2,20 @@
 
 All notable changes to **NanoAmp** will be documented in this file.
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- **Automatic OS language detection** (`Language::detect_system()` in `src/i18n.rs`): automatically selects the matching UI language among the 10 built-in languages on first launch across Windows (`GetUserDefaultUILanguage`), Linux/Unix (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), and macOS (`AppleLanguages`), with zero external dependencies while preserving manual user overrides in `config.json`.
+- **Subsetted & deflate-compressed embedded UI fonts** (`assets/fonts/Ubuntu-Light.ttf` and `Hack-Regular.ttf` with licenses `UFL.txt` and `Hack-Regular.txt`), compressed at build time in `build.rs` (**58.3 KB** total in binary vs. 658.8 KB raw) with 100% glyph coverage across all 10 UI languages and bundled radio metadata.
+
+### Changed & Optimized
+- **30.6% smaller standalone release binary**: Windows `nanoamp.exe` reduced from **8.84 MB → 6.13 MB** (release ZIP **~4.09 MB → ~2.78 MB**) and repository `assets/` reduced by **75.8%** (**2.56 MB → 0.62 MB**) with zero external runtime dependencies preserved.
+- Switched Internet Radio HTTPS transport to **OS-native TLS** (`native-tls` via SChannel on Windows and Security.framework on macOS) and `rustls` with system root certificates (`native-certs`) on Linux.
+- Removed 5 external crates in favor of lightweight built-in / consolidated implementations: in-place pure-Rust 1024-point radix-2 Cooley-Tukey FFT (`rustfft` removed), unified ID3v2 inspection via `lofty` (`id3` removed), minimal RFC 8949 CBOR decoder for C2PA (`ciborium` removed), standard-library recursive directory walker (`walkdir` removed), and native OS config path resolution (`directories` removed).
+- Compressed the bundled CC0 radio directory (`assets/recommended-radio-streams.m3u`) with build-time raw deflate (`build.rs`), stripped `log`/`tracing` calls in release builds (`release_max_level_off`), added Unix linker dead-strip flags (`-Wl,--gc-sections`, `-Wl,--as-needed`, `-Wl,-dead_strip`) in `.cargo/config.toml`, and optimized all PNG and multi-frame `.ico` assets.
+- Streamlined the compact top-left LCD timer row by removing the redundant play-state arrow glyph and centering the digital clock cleanly above the visualizer.
+- Dynamic `User-Agent` header in `src/radio.rs` bound to `CARGO_PKG_VERSION`.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

@@ -18,7 +18,7 @@ This document captures the architecture, design constraints, coding conventions,
 - **CPU-Friendly / No Dedicated GPU Required**:
   - Uses `eframe` with `glow` (no `wgpu`), adaptive idle repaint cadence (`250 ms` idle, `16 ms` playing/scanning), and runs smoothly on integrated graphics or software OpenGL (`llvmpipe`/Mesa).
 - **Documentation Language**: All repository documentation (`README.md`, `docs/*`, `CHANGELOG.md`, `CONTRIBUTING.md`, `AGENTS.md`, code comments) is written in **English**.
-- **UI Localization**: **10 built-in compile-time languages** (`EN, IT, ES, FR, DE, PT, NL, PL, TR, RU`) in `src/i18n.rs`, with zero external translation files.
+- **UI Localization**: **10 built-in compile-time languages** (`EN, IT, ES, FR, DE, PT, NL, PL, TR, RU`) in `src/i18n.rs`, with zero-dependency OS locale auto-detection (`Language::detect_system()`) on first launch and zero external translation files.
 
 ---
 
@@ -41,21 +41,22 @@ This document captures the architecture, design constraints, coding conventions,
 
 ```text
 ├── Cargo.toml / Cargo.lock / rust-toolchain.toml / .cargo/config.toml
-├── build.rs                      # Embeds assets/nanoamp.ico into Windows PE via rc.exe (x64 & arm64)
+├── build.rs                      # Deflate-compresses bundled radio M3U + subsetted fonts; embeds assets/nanoamp.ico on Windows via rc.exe
 ├── renovate.json                 # Renovate config (groups egui + eframe)
 ├── src/
 │   ├── main.rs                   # Entry point, CLI path & --screenshot <out.png>, embedded icon, viewport sizing
 │   ├── config.rs                 # Persistent & portable JSON config (nanoamp.json/.portable or OS config dir)
-│   ├── i18n.rs                   # 10-language static UI strings + completeness unit test
-│   ├── metadata.rs               # ID3v2, Lofty (FLAC/WAV/OGG/M4A), C2PA (GEOB/JUMBF/CBOR), Suno/Udio & sidecar parser
+│   ├── i18n.rs                   # 10-language static UI strings, OS locale auto-detection + completeness unit tests
+│   ├── metadata.rs               # Lofty ID3v2/FLAC/WAV/OGG/M4A, built-in C2PA (GEOB/JUMBF/CBOR), Suno/Udio & sidecar parser
 │   ├── radio.rs                  # CC0 radio directory, GitHub sync, HTTP/HTTPS/ICY/PLS/HLS streamer & Symphonia source
-│   ├── dsp.rs                    # Lock-free atomic DSP bridge, 10-band RBJ biquad EQ, tanh limiter, 1024-pt FFT
+│   ├── dsp.rs                    # Lock-free atomic DSP bridge, 10-band RBJ biquad EQ, tanh limiter, pure-Rust 1024-pt radix-2 FFT
 │   ├── audio.rs                  # Isolated background audio worker thread, device switch & disconnect watchdog
 │   ├── win_drag.rs               # Multi-monitor mixed-DPI physical-pixel borderless window dragger (Win32)
 │   └── ui/
 │       ├── theme.rs              # Theme palettes (NanoAmp hardware chrome & NanoAmp Classic) + 0%–100% opacity
 │       └── mod.rs                # Borderless Winamp UI: Deck, LCD, EQ, AI/Radio Inspector, Playlist, Radio, Windowshade
 ├── assets/
+│   ├── fonts/                    # Subsetted Ubuntu-Light.ttf & Hack-Regular.ttf + UFL.txt / Hack-Regular.txt (deflated by build.rs)
 │   ├── logo.png / icon-64.png / nanoamp.ico / nanoamp.rc
 │   ├── social-preview.png        # 1280x640 PNG (MUST stay < 1 MB for GitHub Social Preview!)
 │   ├── recommended-radio-streams.m3u  # Bundled CC0 snapshot (470+ stations, 16 genres)
@@ -80,10 +81,10 @@ This document captures the architecture, design constraints, coding conventions,
   - **NanoAmp** (default): Brushed dark-metal hardware style matching `assets/social-preview.png` (4 Phillips corner screws per module, steel corner brackets, emerald-glass LCD bezel, dim unlit LED spectrum matrix).
   - **NanoAmp Classic**: Classic Winamp 2.x blue-grey bevels, golden titlebar stripes, pitch-black lime LCD, royal-blue active track highlight.
 - **Compact Top-Left LCD (`112×84`)**:
-  - Top row: play state symbol + digital clock (click clock to toggle elapsed/remaining).
+  - Top row: centered digital clock (click clock to toggle elapsed/remaining).
   - Bottom area: 20-band FFT spectrum / oscilloscope visualizer.
   - **Single-click** (220 ms debounced) on visualizer cycles `Spectrum → Oscilloscope → Off`.
-  - **Double-click** on visualizer toggles showing/hiding the top play-arrow + time row.
+  - **Double-click** on visualizer toggles showing/hiding the top digital time row.
 - **Fixed Footer & Exact Height Fitting**:
   - Status footer lives in `egui::Panel::bottom("nanoamp_status_footer").exact_size(22.0)` with 2-layer-matched opacity so it blends seamlessly with the chassis at any transparency.
   - Windowshade and fixed-height layouts (Main-only, Main+EQ) use `auto_fit_frames` measured content height snapping and preload `AppConfig::initial_window_height()` in `main()`.
@@ -98,7 +99,7 @@ This document captures the architecture, design constraints, coding conventions,
   - `REP: 1` lights up **amber** (distinct from green `REP: ALL`) so single-track repeat is unmistakable.
 - **Internet Radio (`RAD`)**:
   - Sourced from the CC0 repo `https://github.com/deroverda/recommended-radio-streams` (470+ stations, 16 genres bundled in `assets/recommended-radio-streams.m3u`, updatable live via `↻ SYNC` into `radio_directory.json`).
-  - Supports HTTP/HTTPS (`ureq` + `rustls`), vintage SHOUTcast v1 (`ICY 200 OK` raw TCP fallback), inline ICY `StreamTitle` demuxing, `.pls`, `.m3u`, and HLS `.m3u8` (including MPEG-TS `.ts` audio extraction) decoded via `symphonia` straight into `WinampDspSource`.
+  - Supports HTTP/HTTPS (`ureq` + OS-native `native-tls` on Windows/macOS, `rustls` + `native-certs` on Linux), vintage SHOUTcast v1 (`ICY 200 OK` raw TCP fallback), inline ICY `StreamTitle` demuxing, `.pls`, `.m3u`, and HLS `.m3u8` (including MPEG-TS `.ts` audio extraction) decoded via `symphonia` straight into `WinampDspSource`.
   - Users can add single stream URLs or import remote `.m3u`/`.pls`/text lists via `+ URL`.
 
 ---
@@ -127,7 +128,7 @@ This document captures the architecture, design constraints, coding conventions,
 ## 6. Build, Test & Release Commands
 
 ```bash
-# Unit tests (11 offline tests: DSP, metadata/C2PA/Suno, i18n, radio parsers)
+# Unit tests (14 offline tests: DSP/FFT, metadata/C2PA/CBOR/Suno, i18n/OS locale, radio parsers)
 cargo test
 
 # Live Internet radio smoke test (requires network: GitHub sync + live HTTPS MP3 + .pls)
@@ -144,8 +145,9 @@ cargo build --release
 - User config & favorites live in `%APPDATA%\nanoamp\NanoAmp\config\config.json` (Windows), `~/.config/nanoamp/config.json` (Linux), or `~/Library/Application Support/com.nanoamp.NanoAmp/config.json` (macOS).
 - Placing an empty `.portable` file (or `nanoamp.json`) beside the binary switches both config and `radio_directory.json` to portable mode in the executable's folder.
 
-### Pending / Optional Follow-Ups (as of v0.1.0)
+### Pending / Optional Follow-Ups (as of v0.2.0)
+- Standalone Windows release binary is now **6.13 MB** (~2.78 MB ZIP) with subsetted deflate-compressed fonts (`assets/fonts/`), `native-tls` on Windows/macOS, and `release_max_level_off` log stripping.
 - Open Renovate PRs:
   - **PR #6** (`rfd` `0.15 → 0.18`): all CI checks green, ready to merge.
   - **PR #5** (`lofty` `0.22 → 0.26`): requires a small update in `src/metadata.rs` (`&item.key()` and replacement for removed `ItemKey::Unknown`).
-- Release workflow (`release.yml`) now targets 6 platforms (Windows x64/arm64 `.zip`, Linux x64/arm64 `.tar.gz`, macOS arm64/x64 `.tar.gz`), ready for the next tagged release.
+- Release workflow (`release.yml`) targets 6 platforms (Windows x64/arm64 `.zip`, Linux x64/arm64 `.tar.gz`, macOS arm64/x64 `.tar.gz`), ready for tagging `v0.2.0`.

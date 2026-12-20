@@ -3,7 +3,6 @@
 // Author: by Matteo Baccan
 // License: MIT (see LICENSE file for details)
 
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -356,12 +355,61 @@ impl AudioTap {
     }
 }
 
+/// In-place forward radix-2 Cooley-Tukey FFT for power-of-two `FFT_SIZE`.
+fn fft_radix2_inplace(
+    re: &mut [f32; FFT_SIZE],
+    im: &mut [f32; FFT_SIZE],
+    tw_re: &[f32; FFT_SIZE / 2],
+    tw_im: &[f32; FFT_SIZE / 2],
+) {
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..FFT_SIZE {
+        let mut bit = FFT_SIZE >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    // Iterative Cooley-Tukey butterfly stages
+    let mut len = 2usize;
+    while len <= FFT_SIZE {
+        let half = len >> 1;
+        let step = FFT_SIZE / len;
+        let mut start = 0usize;
+        while start < FFT_SIZE {
+            for k in 0..half {
+                let tw = k * step;
+                let wr = tw_re[tw];
+                let wi = tw_im[tw];
+                let i1 = start + k;
+                let i2 = i1 + half;
+                let tr = re[i2] * wr - im[i2] * wi;
+                let ti = re[i2] * wi + im[i2] * wr;
+                re[i2] = re[i1] - tr;
+                im[i2] = im[i1] - ti;
+                re[i1] += tr;
+                im[i1] += ti;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
 /// Real-time Winamp-style 20-band spectrum + falling peaks + oscilloscope state.
 pub struct SpectrumAnalyzer {
-    fft: Arc<dyn Fft<f32>>,
     window: [f32; FFT_SIZE],
-    scratch: Vec<Complex<f32>>,
-    buffer: Vec<Complex<f32>>,
+    tw_re: [f32; FFT_SIZE / 2],
+    tw_im: [f32; FFT_SIZE / 2],
+    fft_re: [f32; FFT_SIZE],
+    fft_im: [f32; FFT_SIZE],
     raw_samples: [f32; FFT_SIZE],
     pub bars: [f32; SPECTRUM_BARS],
     pub peaks: [f32; SPECTRUM_BARS],
@@ -371,18 +419,23 @@ pub struct SpectrumAnalyzer {
 
 impl SpectrumAnalyzer {
     pub fn new() -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let scratch_len = fft.get_inplace_scratch_len();
         let mut window = [0.0f32; FFT_SIZE];
         for (i, w) in window.iter_mut().enumerate() {
             *w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
         }
+        let mut tw_re = [0.0f32; FFT_SIZE / 2];
+        let mut tw_im = [0.0f32; FFT_SIZE / 2];
+        for k in 0..(FFT_SIZE / 2) {
+            let angle = -2.0 * PI * k as f32 / FFT_SIZE as f32;
+            tw_re[k] = angle.cos();
+            tw_im[k] = angle.sin();
+        }
         Self {
-            fft,
             window,
-            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-            buffer: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            tw_re,
+            tw_im,
+            fft_re: [0.0; FFT_SIZE],
+            fft_im: [0.0; FFT_SIZE],
             raw_samples: [0.0; FFT_SIZE],
             bars: [0.0; SPECTRUM_BARS],
             peaks: [0.0; SPECTRUM_BARS],
@@ -414,12 +467,17 @@ impl SpectrumAnalyzer {
             *dst = self.raw_samples[start + i * stride].clamp(-1.0, 1.0);
         }
 
-        // Apply Hann window and run FFT
+        // Apply Hann window and run in-place radix-2 FFT
         for i in 0..FFT_SIZE {
-            self.buffer[i] = Complex::new(self.raw_samples[i] * self.window[i], 0.0);
+            self.fft_re[i] = self.raw_samples[i] * self.window[i];
+            self.fft_im[i] = 0.0;
         }
-        self.fft
-            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+        fft_radix2_inplace(
+            &mut self.fft_re,
+            &mut self.fft_im,
+            &self.tw_re,
+            &self.tw_im,
+        );
 
         // Map bins logarithmically from 45 Hz to 16 kHz across 20 classic Winamp bars
         let min_freq = 45.0_f32;
@@ -439,7 +497,7 @@ impl SpectrumAnalyzer {
 
             let mut max_mag = 0.0_f32;
             for k in k0..k1 {
-                let mag = self.buffer[k].norm() / (FFT_SIZE as f32 * 0.25);
+                let mag = self.fft_re[k].hypot(self.fft_im[k]) / (FFT_SIZE as f32 * 0.25);
                 if mag > max_mag {
                     max_mag = mag;
                 }
@@ -499,5 +557,33 @@ mod tests {
             }
         }
         assert!(max_out > 0.45, "Expected boosted 60Hz output, got {max_out}");
+    }
+
+    #[test]
+    fn radix2_fft_detects_sine_peak_bin() {
+        let mut analyzer = SpectrumAnalyzer::new();
+        let target_bin = 23usize; // ~990.5 Hz at 44.1 kHz
+        for i in 0..FFT_SIZE {
+            let phase = 2.0 * PI * target_bin as f32 * i as f32 / FFT_SIZE as f32;
+            analyzer.fft_re[i] = phase.sin();
+            analyzer.fft_im[i] = 0.0;
+        }
+        fft_radix2_inplace(
+            &mut analyzer.fft_re,
+            &mut analyzer.fft_im,
+            &analyzer.tw_re,
+            &analyzer.tw_im,
+        );
+        let mut peak_bin = 0usize;
+        let mut peak_mag = 0.0f32;
+        for k in 1..(FFT_SIZE / 2) {
+            let m = analyzer.fft_re[k].hypot(analyzer.fft_im[k]);
+            if m > peak_mag {
+                peak_mag = m;
+                peak_bin = k;
+            }
+        }
+        assert_eq!(peak_bin, target_bin);
+        assert!((peak_mag - (FFT_SIZE as f32 / 2.0)).abs() < 1e-2);
     }
 }

@@ -3,11 +3,15 @@
 // Author: by Matteo Baccan
 // License: MIT (see LICENSE file for details)
 
-use ciborium::Value as CborValue;
+use lofty::config::ParseOptions;
+use lofty::id3::v2::{Frame, GeneralEncapsulatedObject, Id3v2Tag};
+use lofty::iff::wav::WavFile;
+use lofty::mpeg::MpegFile;
 use lofty::prelude::{Accessor, AudioFile, ItemKey, TaggedFileExt};
 use lofty::probe::Probe;
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -241,6 +245,14 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
     };
 
     // 1. Read audio properties + generic tags via lofty (MP3, FLAC, OGG, WAV, M4A, etc.)
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_mp3 = ext_lower == "mp3";
+    let is_wav = ext_lower == "wav";
+
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged_file) = probe.read() {
             let props = tagged_file.properties();
@@ -275,11 +287,6 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
                     }
                 }
                 // Collect Lofty items for non-MP3 formats (FLAC Vorbis comments, WAV RIFF/ID3, OGG, M4A, OPUS)
-                let is_mp3 = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("mp3"))
-                    .unwrap_or(false);
                 if !is_mp3 {
                     for item in tag.items() {
                         let key = lofty_item_key_name(item.key());
@@ -324,9 +331,25 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
         }
     }
 
-    // 2. Deep lossless ID3v2 inspection (handles TIT2, TPE1, WOAS, TXXX, COMM, USLT, APIC, GEOB/C2PA)
-    if let Ok(id3_tag) = id3::Tag::read_from_path(path) {
-        parse_id3_tag(&id3_tag, &mut d, load_cover_art);
+    // 2. Deep lossless ID3v2 inspection via lofty (TIT2, TPE1, WOAS, TXXX, COMM, USLT, APIC, GEOB/C2PA)
+    if is_mp3 {
+        if let Ok(file) = File::open(path) {
+            let mut reader = BufReader::new(file);
+            if let Ok(mpeg) = MpegFile::read_from(&mut reader, ParseOptions::new().read_properties(false)) {
+                if let Some(id3v2) = mpeg.id3v2() {
+                    parse_lofty_id3v2_tag(id3v2, &mut d, load_cover_art);
+                }
+            }
+        }
+    } else if is_wav {
+        if let Ok(file) = File::open(path) {
+            let mut reader = BufReader::new(file);
+            if let Ok(wav) = WavFile::read_from(&mut reader, ParseOptions::new().read_properties(false)) {
+                if let Some(id3v2) = wav.id3v2() {
+                    parse_lofty_id3v2_tag(id3v2, &mut d, load_cover_art);
+                }
+            }
+        }
     }
 
     // 3. Parse sidecar .json / .txt files if present beside the audio file
@@ -354,12 +377,12 @@ fn read_track_details_internal(path: &Path, load_cover_art: bool) -> TrackDetail
     d
 }
 
-fn parse_id3_tag(tag: &id3::Tag, d: &mut TrackDetails, load_cover_art: bool) {
-    for frame in tag.frames() {
-        let id = frame.id().to_string();
-        match frame.content() {
-            id3::Content::Text(val) => {
-                let trimmed = clean_id3_str(val);
+fn parse_lofty_id3v2_tag(tag: &Id3v2Tag, d: &mut TrackDetails, load_cover_art: bool) {
+    for frame in tag {
+        let id = frame.id().as_str().to_string();
+        match frame {
+            Frame::Text(t) => {
+                let trimmed = clean_id3_str(&t.value);
                 if !trimmed.is_empty() {
                     d.raw_tags.push((id.clone(), trimmed.clone()));
                     match id.as_str() {
@@ -373,9 +396,18 @@ fn parse_id3_tag(tag: &id3::Tag, d: &mut TrackDetails, load_cover_art: bool) {
                     }
                 }
             }
-            id3::Content::ExtendedText(ext) => {
+            Frame::Timestamp(ts) => {
+                let rendered = ts.timestamp.to_string();
+                if !rendered.is_empty() {
+                    d.raw_tags.push((id.clone(), rendered.clone()));
+                    if matches!(id.as_str(), "TDRC" | "TYER") {
+                        d.year = Some(rendered);
+                    }
+                }
+            }
+            Frame::UserText(ext) => {
                 let desc = clean_id3_str(&ext.description);
-                let val = clean_id3_str(&ext.value);
+                let val = clean_id3_str(&ext.content);
                 let label = if desc.is_empty() {
                     id.clone()
                 } else {
@@ -385,19 +417,19 @@ fn parse_id3_tag(tag: &id3::Tag, d: &mut TrackDetails, load_cover_art: bool) {
                 ingest_custom_kv(d, &desc, &val);
                 parse_suno_comment_kv(d, &val);
             }
-            id3::Content::Link(url) => {
-                let u = clean_id3_str(url);
-                if !u.is_empty() {
-                    d.raw_tags.push((id.clone(), u.clone()));
+            Frame::Url(u) => {
+                let url = clean_id3_str(u.url());
+                if !url.is_empty() {
+                    d.raw_tags.push((id.clone(), url.clone()));
                     if d.source_url.is_none() || id == "WOAS" {
-                        d.source_url = Some(u.clone());
+                        d.source_url = Some(url.clone());
                     }
-                    infer_provider_from_url(d, &u);
+                    infer_provider_from_url(d, &url);
                 }
             }
-            id3::Content::ExtendedLink(ext) => {
+            Frame::UserUrl(ext) => {
                 let desc = clean_id3_str(&ext.description);
-                let link = clean_id3_str(&ext.link);
+                let link = clean_id3_str(&ext.content);
                 let label = if desc.is_empty() {
                     id.clone()
                 } else {
@@ -409,25 +441,27 @@ fn parse_id3_tag(tag: &id3::Tag, d: &mut TrackDetails, load_cover_art: bool) {
                 }
                 infer_provider_from_url(d, &link);
             }
-            id3::Content::Comment(c) => {
+            Frame::Comment(c) => {
                 let desc = clean_id3_str(&c.description);
+                let lang = std::str::from_utf8(&c.language).unwrap_or("und");
                 let label = if desc.is_empty() {
-                    format!("{id} ({})", c.lang)
+                    format!("{id} ({lang})")
                 } else {
-                    format!("{id}:{desc} ({})", c.lang)
+                    format!("{id}:{desc} ({lang})")
                 };
-                let text = clean_id3_str(&c.text);
+                let text = clean_id3_str(&c.content);
                 d.raw_tags.push((label, text.clone()));
                 parse_suno_comment_kv(d, &text);
                 ingest_custom_kv(d, &desc, &text);
             }
-            id3::Content::Lyrics(l) => {
+            Frame::UnsynchronizedText(l) => {
                 let desc = clean_id3_str(&l.description);
-                let text = clean_id3_str(&l.text);
+                let text = clean_id3_str(&l.content);
+                let lang = std::str::from_utf8(&l.language).unwrap_or("und");
                 let label = if desc.is_empty() {
-                    format!("{id} ({})", l.lang)
+                    format!("{id} ({lang})")
                 } else {
-                    format!("{id}:{desc} ({})", l.lang)
+                    format!("{id}:{desc} ({lang})")
                 };
                 d.raw_tags.push((label, text.clone()));
                 if d.lyrics.is_none() || text.len() > d.lyrics.as_ref().map(|s| s.len()).unwrap_or(0)
@@ -435,41 +469,53 @@ fn parse_id3_tag(tag: &id3::Tag, d: &mut TrackDetails, load_cover_art: bool) {
                     d.lyrics = Some(text);
                 }
             }
-            id3::Content::Picture(pic) => {
+            Frame::Picture(pic) => {
+                let mime = pic
+                    .picture
+                    .mime_type()
+                    .map(|m| m.as_str())
+                    .unwrap_or("image/*");
+                let data = pic.picture.data();
                 d.raw_tags.push((
                     id.clone(),
-                    format!(
-                        "{} ({:?}, {} bytes)",
-                        pic.mime_type,
-                        pic.picture_type,
-                        pic.data.len()
-                    ),
+                    format!("{} ({:?}, {} bytes)", mime, pic.picture.pic_type(), data.len()),
                 ));
-                if load_cover_art && d.cover_art.is_none() && !pic.data.is_empty() {
-                    d.cover_art = Some(pic.data.clone());
+                if load_cover_art && d.cover_art.is_none() && !data.is_empty() {
+                    d.cover_art = Some(data.to_vec());
                 }
             }
-            id3::Content::EncapsulatedObject(geob) => {
-                let summary = format!(
-                    "mime={} desc={} ({} bytes)",
-                    geob.mime_type,
-                    geob.description,
-                    geob.data.len()
-                );
-                d.raw_tags.push((id.clone(), summary));
-                if geob.mime_type.to_ascii_lowercase().contains("c2pa")
-                    || geob.description.to_ascii_lowercase().contains("c2pa")
-                {
-                    d.c2pa_present = true;
-                    parse_c2pa_jumbf(&geob.data, d);
+            Frame::Binary(bin) => {
+                if id == "GEOB" {
+                    if let Ok(geob) = GeneralEncapsulatedObject::parse(&bin.data, bin.flags()) {
+                        let mime = geob.mime_type.as_deref().unwrap_or("");
+                        let desc = geob.descriptor.as_deref().unwrap_or("");
+                        let summary = format!(
+                            "mime={} desc={} ({} bytes)",
+                            mime,
+                            desc,
+                            geob.data.len()
+                        );
+                        d.raw_tags.push((id.clone(), summary));
+                        if mime.to_ascii_lowercase().contains("c2pa")
+                            || desc.to_ascii_lowercase().contains("c2pa")
+                        {
+                            d.c2pa_present = true;
+                            parse_c2pa_jumbf(&geob.data, d);
+                        }
+                        continue;
+                    }
                 }
-            }
-            id3::Content::Unknown(u) => {
                 d.raw_tags
-                    .push((id.clone(), format!("<binary {} bytes>", u.data.len())));
+                    .push((id.clone(), format!("<binary {} bytes>", bin.data.len())));
+            }
+            Frame::Private(p) => {
+                d.raw_tags.push((
+                    id.clone(),
+                    format!("owner={} ({} bytes)", p.owner, p.private_data.len()),
+                ));
             }
             other => {
-                d.raw_tags.push((id.clone(), format!("{other}")));
+                d.raw_tags.push((id.clone(), format!("{other:?}")));
             }
         }
     }
@@ -715,7 +761,7 @@ fn walk_jumbf_boxes(
                 let lbl = current_label
                     .clone()
                     .unwrap_or_else(|| "c2pa.cbor".to_string());
-                if let Ok(val) = ciborium::de::from_reader::<CborValue, _>(Cursor::new(payload)) {
+                if let Some(val) = decode_cbor(payload) {
                     extract_c2pa_cbor(&lbl, &val, assertions, d);
                 }
             }
@@ -792,6 +838,203 @@ fn extract_c2pa_cbor(
     }
 }
 
+/// Compact read-only RFC 8949 CBOR value tree for C2PA JUMBF assertions.
+#[derive(Debug, Clone)]
+enum CborValue {
+    Int(i128),
+    Bytes(Vec<u8>),
+    Text(String),
+    Array(Vec<CborValue>),
+    Map(Vec<(CborValue, CborValue)>),
+    Tag(Box<CborValue>),
+    Bool(bool),
+    Float(f64),
+    Null,
+}
+
+fn decode_cbor(data: &[u8]) -> Option<CborValue> {
+    let mut pos = 0usize;
+    decode_cbor_item(data, &mut pos, 0)
+}
+
+fn cbor_read_uint(data: &[u8], pos: &mut usize, ai: u8) -> Option<u64> {
+    match ai {
+        0..=23 => Some(ai as u64),
+        24 => {
+            let b = *data.get(*pos)?;
+            *pos += 1;
+            Some(b as u64)
+        }
+        25 => {
+            let s = data.get(*pos..*pos + 2)?;
+            *pos += 2;
+            Some(u16::from_be_bytes([s[0], s[1]]) as u64)
+        }
+        26 => {
+            let s = data.get(*pos..*pos + 4)?;
+            *pos += 4;
+            Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as u64)
+        }
+        27 => {
+            let s = data.get(*pos..*pos + 8)?;
+            *pos += 8;
+            Some(u64::from_be_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+        }
+        _ => None,
+    }
+}
+
+fn decode_f16(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as f64;
+    match exp {
+        0 => sign * (frac / 1024.0) * 2.0_f64.powi(-14),
+        31 => {
+            if frac == 0.0 {
+                sign * f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2.0_f64.powi(exp - 15),
+    }
+}
+
+fn decode_cbor_item(data: &[u8], pos: &mut usize, depth: usize) -> Option<CborValue> {
+    if depth > 64 {
+        return None;
+    }
+    let head = *data.get(*pos)?;
+    *pos += 1;
+    let major = head >> 5;
+    let ai = head & 0x1f;
+
+    match major {
+        0 => Some(CborValue::Int(cbor_read_uint(data, pos, ai)? as i128)),
+        1 => Some(CborValue::Int(-1 - (cbor_read_uint(data, pos, ai)? as i128))),
+        2 => {
+            if ai == 31 {
+                let mut buf = Vec::new();
+                while *data.get(*pos)? != 0xff {
+                    match decode_cbor_item(data, pos, depth + 1)? {
+                        CborValue::Bytes(chunk) => buf.extend_from_slice(&chunk),
+                        _ => return None,
+                    }
+                }
+                *pos += 1;
+                Some(CborValue::Bytes(buf))
+            } else {
+                let len = usize::try_from(cbor_read_uint(data, pos, ai)?).ok()?;
+                let end = pos.checked_add(len)?;
+                let slice = data.get(*pos..end)?;
+                *pos = end;
+                Some(CborValue::Bytes(slice.to_vec()))
+            }
+        }
+        3 => {
+            if ai == 31 {
+                let mut s = String::new();
+                while *data.get(*pos)? != 0xff {
+                    match decode_cbor_item(data, pos, depth + 1)? {
+                        CborValue::Text(chunk) => s.push_str(&chunk),
+                        _ => return None,
+                    }
+                }
+                *pos += 1;
+                Some(CborValue::Text(s))
+            } else {
+                let len = usize::try_from(cbor_read_uint(data, pos, ai)?).ok()?;
+                let end = pos.checked_add(len)?;
+                let slice = data.get(*pos..end)?;
+                *pos = end;
+                Some(CborValue::Text(String::from_utf8_lossy(slice).into_owned()))
+            }
+        }
+        4 => {
+            let mut items = Vec::new();
+            if ai == 31 {
+                while *data.get(*pos)? != 0xff {
+                    items.push(decode_cbor_item(data, pos, depth + 1)?);
+                }
+                *pos += 1;
+            } else {
+                let len = usize::try_from(cbor_read_uint(data, pos, ai)?).ok()?;
+                if len > data.len() - *pos {
+                    return None;
+                }
+                items.reserve(len);
+                for _ in 0..len {
+                    items.push(decode_cbor_item(data, pos, depth + 1)?);
+                }
+            }
+            Some(CborValue::Array(items))
+        }
+        5 => {
+            let mut entries = Vec::new();
+            if ai == 31 {
+                while *data.get(*pos)? != 0xff {
+                    let k = decode_cbor_item(data, pos, depth + 1)?;
+                    let v = decode_cbor_item(data, pos, depth + 1)?;
+                    entries.push((k, v));
+                }
+                *pos += 1;
+            } else {
+                let len = usize::try_from(cbor_read_uint(data, pos, ai)?).ok()?;
+                if len > (data.len() - *pos) / 2 {
+                    return None;
+                }
+                entries.reserve(len);
+                for _ in 0..len {
+                    let k = decode_cbor_item(data, pos, depth + 1)?;
+                    let v = decode_cbor_item(data, pos, depth + 1)?;
+                    entries.push((k, v));
+                }
+            }
+            Some(CborValue::Map(entries))
+        }
+        6 => {
+            let _tag = cbor_read_uint(data, pos, ai)?;
+            let inner = decode_cbor_item(data, pos, depth + 1)?;
+            Some(CborValue::Tag(Box::new(inner)))
+        }
+        7 => match ai {
+            20 => Some(CborValue::Bool(false)),
+            21 => Some(CborValue::Bool(true)),
+            22 | 23 => Some(CborValue::Null),
+            24 => {
+                let _ = data.get(*pos)?;
+                *pos += 1;
+                Some(CborValue::Null)
+            }
+            25 => {
+                let s = data.get(*pos..*pos + 2)?;
+                *pos += 2;
+                Some(CborValue::Float(decode_f16(u16::from_be_bytes([s[0], s[1]]))))
+            }
+            26 => {
+                let s = data.get(*pos..*pos + 4)?;
+                *pos += 4;
+                Some(CborValue::Float(
+                    f32::from_be_bytes([s[0], s[1], s[2], s[3]]) as f64,
+                ))
+            }
+            27 => {
+                let s = data.get(*pos..*pos + 8)?;
+                *pos += 8;
+                Some(CborValue::Float(f64::from_be_bytes([
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ])))
+            }
+            0..=19 => Some(CborValue::Null),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn flatten_cbor(prefix: &str, value: &CborValue, out: &mut Vec<(String, String)>) {
     match value {
         CborValue::Map(entries) => {
@@ -822,14 +1065,11 @@ fn flatten_cbor(prefix: &str, value: &CborValue, out: &mut Vec<(String, String)>
         }
         CborValue::Text(s) => out.push((prefix.to_string(), s.clone())),
         CborValue::Bool(b) => out.push((prefix.to_string(), b.to_string())),
-        CborValue::Integer(i) => {
-            let n: i128 = (*i).into();
-            out.push((prefix.to_string(), n.to_string()));
-        }
+        CborValue::Int(n) => out.push((prefix.to_string(), n.to_string())),
         CborValue::Float(f) => out.push((prefix.to_string(), format!("{f}"))),
         CborValue::Bytes(b) => out.push((prefix.to_string(), format!("<bytes len={}>", b.len()))),
-        CborValue::Tag(_, inner) => flatten_cbor(prefix, inner, out),
-        _ => {}
+        CborValue::Tag(inner) => flatten_cbor(prefix, inner, out),
+        CborValue::Null => {}
     }
 }
 
@@ -1125,18 +1365,65 @@ Lost in this empty space...";
     }
 
     #[test]
+    fn decodes_c2pa_cbor_claims() {
+        // CBOR map {"providerName": "Suno", "systemVersion": "v4.5", "verified": true, "n": -5}
+        let mut payload = Vec::new();
+        payload.push(0xa4); // map(4)
+        for (k, v_bytes) in [
+            ("providerName", {
+                let mut v = vec![0x64];
+                v.extend_from_slice(b"Suno");
+                v
+            }),
+            ("systemVersion", {
+                let mut v = vec![0x64];
+                v.extend_from_slice(b"v4.5");
+                v
+            }),
+            ("verified", vec![0xf5]), // true
+            ("n", vec![0x24]),        // -5
+        ] {
+            payload.push(0x60 | (k.len() as u8));
+            payload.extend_from_slice(k.as_bytes());
+            payload.extend_from_slice(&v_bytes);
+        }
+        let val = decode_cbor(&payload).expect("valid CBOR map");
+        let mut assertions = BTreeMap::new();
+        let mut d = TrackDetails::default();
+        extract_c2pa_cbor("c2pa.claim", &val, &mut assertions, &mut d);
+        assert_eq!(d.ai_provider.as_deref(), Some("Suno"));
+        assert_eq!(d.ai_model.as_deref(), Some("v4.5"));
+        assert_eq!(
+            assertions.get("c2pa.claim.verified").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            assertions.get("c2pa.claim.n").map(String::as_str),
+            Some("-5")
+        );
+    }
+
+    #[test]
     #[ignore]
     fn real_folder_smoke_test() {
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect(&p, out);
+                } else if p.is_file() && is_supported_audio_file(&p) {
+                    out.push(p);
+                }
+            }
+        }
         let dir = std::env::var("NANOAMP_TEST_DIR")
             .unwrap_or_else(|_| r"D:\youtube\mp3\mp3".to_string());
         let start = std::time::Instant::now();
         let mut files = Vec::new();
-        for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if p.is_file() && is_supported_audio_file(p) {
-                files.push(p.to_path_buf());
-            }
-        }
+        collect(Path::new(&dir), &mut files);
         files.sort();
         assert!(!files.is_empty(), "No audio files found in {dir}");
 

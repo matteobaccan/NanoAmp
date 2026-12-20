@@ -13,7 +13,7 @@ NanoAmp is designed around four core principles:
 src/
 ├── main.rs        # Native entry point, CLI path & --screenshot handling, embedded window icon
 ├── config.rs      # Persistent & portable JSON configuration (volume, EQ, favorites, custom radios, UI toggles)
-├── i18n.rs        # Zero-dependency compile-time UI localization (10 languages)
+├── i18n.rs        # Zero-dependency compile-time UI localization (10 languages + OS locale auto-detection)
 ├── metadata.rs    # ID3v2, Lofty, C2PA (GEOB/JUMBF/CBOR), Suno/AI prompt & sidecar parser
 ├── radio.rs       # Internet radio directory, GitHub sync, HTTP/HTTPS/ICY/PLS/HLS streamer & Symphonia source
 ├── dsp.rs         # Lock-free atomic DSP bridge, 10-band RBJ biquad EQ, 1024-pt FFT analyzer
@@ -28,7 +28,7 @@ src/
 
 ```text
 Local Audio File (MP3/FLAC/WAV/OGG/M4A/AAC)    OR    Live Internet Radio (HTTP/HTTPS/ICY/PLS/HLS)
-  │                                                    │  ureq + rustls (or raw ICY v1) -> IcyStreamReader / HlsStreamReader
+  │                                                    │  ureq + OS native TLS (Win/macOS) / rustls (Linux) (or raw ICY v1) -> IcyStreamReader / HlsStreamReader
   ▼                                                    ▼  -> 256 KB BufferedStreamReader -> SymphoniaStreamSource
 rodio::Decoder (Symphonia, seekable)            SymphoniaStreamSource (Symphonia, non-seekable live)
   │  i16 interleaved samples                           │  i16 interleaved samples
@@ -52,27 +52,28 @@ Isolated Audio Worker Thread: rodio::Sink -> cpal (WASAPI / CoreAudio / ALSA / P
 - Biquad filter delay lines (`z1`, `z2`) are reset automatically on seek to eliminate audio clicks.
 
 ### Real-Time Spectrum & Oscilloscope Visualizer
-- The UI reads a 1024-sample mono snapshot from `AudioTap`, applies a **Hann window**, and computes a forward FFT via `rustfft`.
+- The UI reads a 1024-sample mono snapshot from `AudioTap`, applies a **Hann window**, and computes an in-place 1024-point **radix-2 Cooley-Tukey FFT** in pure Rust (zero external FFT crate).
 - Bins are grouped logarithmically from `45 Hz` to `16.5 kHz` into **20 Winamp-style segmented bars** with smooth gravity falloff and peak-hold caps.
 - When paused or stopped, bars fall gently to zero and UI repaint cadence drops to `250 ms` (~0% CPU idle).
 
 ## Internet Radio Streaming Pipeline
-- **Directory & Sync** (`src/radio.rs`): Embeds a compact CC0 snapshot (`assets/recommended-radio-streams.m3u`, ~54 KB) from `deroverda/recommended-radio-streams` for instant offline startup, and fetches all 16 per-genre `.m3u` playlists in parallel on `↻ SYNC`, caching the result in `radio_directory.json` alongside `config.json`.
-- **Protocol Support**: Uses pure-Rust `ureq` + `rustls` + `webpki-roots` (no OpenSSL or external DLLs) with automatic raw-TCP fallback for vintage SHOUTcast v1 `ICY 200 OK` servers, recursive `.pls` / `.m3u` resolution, and a pure-Rust HLS `.m3u8` segment streamer with MPEG-TS (`.ts`) audio elementary-stream extraction.
+- **Directory & Sync** (`src/radio.rs`): Embeds a deflate-compressed CC0 snapshot (`assets/recommended-radio-streams.m3u`, ~14 KB compressed in binary) from `deroverda/recommended-radio-streams` for instant offline startup, and fetches all 16 per-genre `.m3u` playlists in parallel on `↻ SYNC`, caching the result in `radio_directory.json` alongside `config.json`.
+- **Protocol Support**: Uses `ureq` with OS-native TLS (SChannel on Windows, Security.framework on macOS) and `rustls` with system root certificates on Linux (no OpenSSL or external DLLs), with automatic raw-TCP fallback for vintage SHOUTcast v1 `ICY 200 OK` servers, recursive `.pls` / `.m3u` resolution, and a pure-Rust HLS `.m3u8` segment streamer with MPEG-TS (`.ts`) audio elementary-stream extraction.
 - **ICY Metadata & Buffering**: `IcyStreamReader` strips inline metadata blocks every `icy-metaint` bytes and updates `LiveStreamInfo.now_playing` atomically, while `BufferedStreamReader` prefetches into a 256 KB ring buffer on a dedicated reader thread with instant cancellation via an `AtomicBool` flag when switching or stopping stations.
 - **Disconnect Resilience** (`src/audio.rs`): `OutputStream` and `Sink` live exclusively on an isolated background worker thread so a stalled or unplugged USB/Bluetooth/HDMI device can never freeze the GUI; a sample-heartbeat watchdog automatically falls back to `System Default` and resumes playback.
 
 ## Metadata Scanning Strategy
 To keep large libraries (hundreds or thousands of MP3s) instant:
-- Folder scanning runs on a dedicated background thread (`walkdir` + `std::sync::mpsc`) streaming `TrackSummary` entries incrementally into the playlist.
+- Folder scanning runs on a dedicated background thread (`std::fs::read_dir` + `std::sync::mpsc`) streaming `TrackSummary` entries incrementally into the playlist.
 - `TrackSummary` omits cover-art byte buffers and full raw tag tables so RAM stays tiny even for thousands of files.
 - Full `TrackDetails` (cover art decoding, full lyrics, raw ID3v2/Lofty frame table, C2PA assertions, and sidecar `.json`/`.txt`) are loaded on demand when a track is clicked or played (< 2 ms per track).
 
 ## Portable Mono-EXE & Binary Size Optimization
-NanoAmp is pinned to **Rust 1.100.1** (`rust-toolchain.toml`) and aggressively optimized for binary size:
+NanoAmp is pinned to **Rust 1.100.1** (`rust-toolchain.toml`) and aggressively optimized for binary size (~6.1 MB standalone Windows mono-exe, ~2.8 MB release ZIP):
 - `[profile.release]`: `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`, `overflow-checks = false`.
-- **Feature pruning**: disables unused features (`accesskit`, `persistence`, `web_screen_reader`, `bmp`/`gif`, unused audio codecs) while keeping full `MP3/FLAC/WAV/OGG/AAC/M4A` playback and embedded fonts.
-- **Windows static standalone linking** (`.cargo/config.toml`): links the MSVC C runtime statically (`+crt-static`) with `/OPT:REF` and `/OPT:ICF` (identical COMDAT folding), so `nanoamp.exe` depends strictly on built-in Windows OS DLLs.
+- **Feature & crate pruning**: disables unused features (`default_fonts`, `accesskit`, `persistence`, `web_screen_reader`, `bmp`/`gif`/`webp`, unused audio codecs), strips `log`/`tracing` calls at compile time (`release_max_level_off`), and uses zero-dependency built-in implementations for 1024-pt FFT, RFC 8949 CBOR/C2PA decoding, recursive folder scanning, and OS config path resolution.
+- **Subsetted & deflate-compressed embedded assets** (`build.rs`): compresses the bundled CC0 radio directory (`assets/recommended-radio-streams.m3u`) and subsetted UI fonts (`assets/fonts/Ubuntu-Light.ttf` + `Hack-Regular.ttf`, ~58 KB compressed covering all 10 UI languages) with raw deflate at build time and inflates them on startup.
+- **Native static/dead-strip linking** (`.cargo/config.toml`): Windows links MSVC CRT statically (`+crt-static`, `/OPT:REF`, `/OPT:ICF`) so `nanoamp.exe` depends strictly on built-in Windows OS DLLs; Linux uses `-Wl,--gc-sections` / `-Wl,--as-needed` and macOS uses `-Wl,-dead_strip`.
 - **Portable configuration** (`src/config.rs`):
   1. If `nanoamp.json` or `.portable` exists in the same folder as the `nanoamp` executable, configuration (`nanoamp.json`) and cached radio directory (`radio_directory.json`) are stored right next to the binary.
   2. Otherwise, files are stored cleanly in the standard OS user config directory (`%APPDATA%\nanoamp\NanoAmp\config\` on Windows, `~/.config/nanoamp/` on Linux, `~/Library/Application Support/com.nanoamp.NanoAmp/` on macOS).

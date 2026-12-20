@@ -37,7 +37,7 @@ NanoAmp automatically parses bracketed directives placed in `USLT` lyrics:
 ### 4. Embedded C2PA Provenance (`GEOB` / `application/c2pa`)
 Many Suno exports embed an ISO BMFF **JUMBF** manifest store inside an ID3v2 `GEOB` frame (`mime = application/c2pa`).
 
-NanoAmp includes a pure-Rust JUMBF box walker + CBOR decoder (`ciborium`) that parses C2PA assertions without external native libraries:
+NanoAmp includes a pure-Rust JUMBF box walker + minimal RFC 8949 CBOR decoder (zero external CBOR crate) that parses C2PA assertions without external native libraries:
 - `com.suno.provenance`:
   - `providerName` (e.g. `Suno, Inc.`)
   - `systemName` (e.g. `Suno`)
