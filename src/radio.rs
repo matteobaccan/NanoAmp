@@ -2949,6 +2949,7 @@ pub struct SymphoniaStreamSource {
 }
 
 /// Connects to an Internet radio URL (MP3/AAC/OGG/FLAC/PLS/M3U/HLS) and returns a live `rodio::Source`.
+#[cfg(test)]
 pub fn open_live_stream_source(
     url: &str,
     info: Arc<Mutex<LiveStreamInfo>>,
