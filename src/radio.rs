@@ -14,6 +14,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -2818,14 +2819,14 @@ impl Drop for BufferedStreamReader {
     }
 }
 
-/// Real-time Symphonia decoder implementing `rodio::Source<Item = i16>` over a non-seekable live HTTP stream.
+/// Real-time Symphonia decoder implementing `rodio::Source` (`f32`) over a non-seekable live HTTP stream.
 pub struct SymphoniaStreamSource {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn SymphDecoder>,
     track_id: u32,
     sample_rate: u32,
     channels: u16,
-    samples: Vec<i16>,
+    samples: Vec<f32>,
     sample_pos: usize,
     stop_flag: Arc<AtomicBool>,
 }
@@ -2957,7 +2958,7 @@ impl SymphoniaStreamSource {
                     }
                     self.sample_rate = spec.rate;
                     self.channels = spec.channels.count().max(1) as u16;
-                    let mut sbuf = SampleBuffer::<i16>::new(frames as u64, spec);
+                    let mut sbuf = SampleBuffer::<f32>::new(frames as u64, spec);
                     sbuf.copy_interleaved_ref(decoded);
                     self.samples.clear();
                     self.samples.extend_from_slice(sbuf.samples());
@@ -2979,7 +2980,7 @@ impl SymphoniaStreamSource {
 }
 
 impl Iterator for SymphoniaStreamSource {
-    type Item = i16;
+    type Item = f32;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -2993,16 +2994,16 @@ impl Iterator for SymphoniaStreamSource {
 }
 
 impl Source for SymphoniaStreamSource {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         None
     }
 
-    fn channels(&self) -> u16 {
-        self.channels
+    fn channels(&self) -> NonZero<u16> {
+        NonZero::new(self.channels.max(1)).unwrap()
     }
 
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    fn sample_rate(&self) -> NonZero<u32> {
+        NonZero::new(self.sample_rate.max(8000)).unwrap()
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -3017,7 +3018,7 @@ impl Drop for SymphoniaStreamSource {
 }
 
 struct PcmRingState {
-    samples: VecDeque<i16>,
+    samples: VecDeque<f32>,
     sample_rate: u32,
     channels: u16,
     ready: bool,
@@ -3082,8 +3083,8 @@ impl LiveRadioFeed {
                 }
             };
 
-            let sr = src.sample_rate().max(8000);
-            let ch = src.channels().max(1);
+            let sr = src.sample_rate().get().max(8000);
+            let ch = src.channels().get().max(1);
             // Keep up to ~2 s of decoded PCM in the ring; if output is paused/switching,
             // drop oldest whole frames so HTTP & RadioRecorder never block or stall.
             let max_ring_samples = (sr as usize) * (ch as usize) * 2;
@@ -3194,7 +3195,7 @@ pub struct LiveRadioOutputSource {
     consumer_stop: Arc<AtomicBool>,
     sample_rate: u32,
     channels: u16,
-    local_chunk: Vec<i16>,
+    local_chunk: Vec<f32>,
     local_pos: usize,
 }
 
@@ -3234,7 +3235,7 @@ impl LiveRadioOutputSource {
 }
 
 impl Iterator for LiveRadioOutputSource {
-    type Item = i16;
+    type Item = f32;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -3248,16 +3249,16 @@ impl Iterator for LiveRadioOutputSource {
 }
 
 impl Source for LiveRadioOutputSource {
-    fn current_frame_len(&self) -> Option<usize> {
+    fn current_span_len(&self) -> Option<usize> {
         None
     }
 
-    fn channels(&self) -> u16 {
-        self.channels
+    fn channels(&self) -> NonZero<u16> {
+        NonZero::new(self.channels.max(1)).unwrap()
     }
 
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    fn sample_rate(&self) -> NonZero<u32> {
+        NonZero::new(self.sample_rate.max(8000)).unwrap()
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -3656,7 +3657,7 @@ mod tests {
     fn live_radio_feed_survives_output_consumer_detach_and_reattach() {
         let pcm = Arc::new((
             Mutex::new(PcmRingState {
-                samples: [100i16, -100, 200, -200, 300, -300, 400, -400]
+                samples: [0.1f32, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4]
                     .into_iter()
                     .collect(),
                 sample_rate: 44100,
@@ -3675,8 +3676,8 @@ mod tests {
         // First output device consumes 2 samples, then detaches (simulating OUT device switch)
         let stop1 = Arc::new(AtomicBool::new(false));
         let mut out1 = feed.attach_output(Arc::clone(&stop1)).unwrap();
-        assert_eq!(out1.next(), Some(100));
-        assert_eq!(out1.next(), Some(-100));
+        assert_eq!(out1.next(), Some(0.1));
+        assert_eq!(out1.next(), Some(-0.1));
         stop1.store(true, Ordering::Release);
         drop(out1);
 
@@ -3687,13 +3688,13 @@ mod tests {
         {
             let (lock, cvar) = &*pcm;
             let mut g = lock.lock().unwrap();
-            g.samples.extend([500i16, -500]);
+            g.samples.extend([0.5f32, -0.5]);
             cvar.notify_all();
         }
         let stop2 = Arc::new(AtomicBool::new(false));
         let mut out2 = feed.attach_output(stop2).unwrap();
-        assert_eq!(out2.next(), Some(500));
-        assert_eq!(out2.next(), Some(-500));
+        assert_eq!(out2.next(), Some(0.5));
+        assert_eq!(out2.next(), Some(-0.5));
         feed.stop();
         assert!(feed.is_stopped());
     }

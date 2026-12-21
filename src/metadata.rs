@@ -1691,8 +1691,8 @@ Lost in this empty space...";
         let decoder = rodio::Decoder::new(std::io::BufReader::new(file))
             .expect("rodio must decode WAV");
         use rodio::Source;
-        assert_eq!(decoder.sample_rate(), 44_100);
-        assert_eq!(decoder.channels(), 1);
+        assert_eq!(decoder.sample_rate().get(), 44_100);
+        assert_eq!(decoder.channels().get(), 1);
 
         let _ = std::fs::remove_file(&tmp_wav);
     }
