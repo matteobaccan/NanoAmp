@@ -10,9 +10,10 @@ use crate::radio::{
 };
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::source::SeekError;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use std::fs::File;
 use std::io::BufReader;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -54,7 +55,7 @@ const FADE_CMD_RESET_IN: u8 = 2;
 /// lock-free heartbeat so disconnected audio devices are detected immediately.
 struct WinampDspSource<S>
 where
-    S: Source<Item = i16>,
+    S: Source,
 {
     inner: S,
     params: Arc<SharedDspParams>,
@@ -84,7 +85,7 @@ where
 
 impl<S> WinampDspSource<S>
 where
-    S: Source<Item = i16>,
+    S: Source,
 {
     fn new(
         inner: S,
@@ -95,8 +96,8 @@ where
         source_frames_pos: Arc<AtomicU64>,
         is_live_stream: bool,
     ) -> Self {
-        let channels = (inner.channels().max(1) as usize).min(8);
-        let sample_rate = inner.sample_rate().max(8000);
+        let channels = (inner.channels().get().max(1) as usize).min(8);
+        let sample_rate = inner.sample_rate().get().max(8000);
         let mut eq = GraphicEqBank::new(sample_rate);
         eq.sync_from(&params);
         let fade_frames = (sample_rate as f32 * 0.025).max(1.0);
@@ -129,10 +130,10 @@ where
     #[inline]
     fn read_inner_frame(&mut self, dst: &mut [f32; 8]) -> bool {
         for slot in dst.iter_mut().take(self.channels) {
-            let Some(raw) = self.inner.next() else {
+            let Some(sample) = self.inner.next() else {
                 return false;
             };
-            *slot = raw as f32 / 32768.0;
+            *slot = sample;
         }
         self.frames_consumed_local += 1;
         true
@@ -194,7 +195,7 @@ where
 
 impl<S> Iterator for WinampDspSource<S>
 where
-    S: Source<Item = i16>,
+    S: Source,
 {
     type Item = f32;
 
@@ -271,18 +272,18 @@ where
 
 impl<S> Source for WinampDspSource<S>
 where
-    S: Source<Item = i16>,
+    S: Source,
 {
-    fn current_frame_len(&self) -> Option<usize> {
-        self.inner.current_frame_len()
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
     }
 
-    fn channels(&self) -> u16 {
-        self.channels as u16
+    fn channels(&self) -> NonZero<u16> {
+        NonZero::new(self.channels.max(1) as u16).unwrap()
     }
 
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    fn sample_rate(&self) -> NonZero<u32> {
+        NonZero::new(self.sample_rate.max(8000)).unwrap()
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -313,27 +314,34 @@ pub fn list_output_devices() -> Vec<String> {
     let Ok(devices) = host.output_devices() else {
         return Vec::new();
     };
-    let mut names: Vec<String> = devices.filter_map(|d| d.name().ok()).collect();
+    let mut names: Vec<String> = devices
+        .filter_map(|d| d.description().ok().map(|desc| desc.name().to_string()))
+        .collect();
     names.sort();
     names.dedup();
     names
 }
 
-fn open_output_stream(
-    device_name: Option<&str>,
-) -> Result<(OutputStream, OutputStreamHandle), String> {
+fn open_output_stream(device_name: Option<&str>) -> Result<MixerDeviceSink, String> {
     if let Some(wanted) = device_name {
         let host = rodio::cpal::default_host();
         if let Ok(devices) = host.output_devices() {
             for dev in devices {
-                if dev.name().ok().as_deref() == Some(wanted) {
-                    return OutputStream::try_from_device(&dev)
-                        .map_err(|e| format!("Cannot open device '{wanted}': {e}"));
+                let name = dev.description().ok().map(|d| d.name().to_string());
+                if name.as_deref() == Some(wanted) {
+                    let mut sink = DeviceSinkBuilder::from_device(dev)
+                        .and_then(|b| b.open_sink_or_fallback())
+                        .map_err(|e| format!("Cannot open device '{wanted}': {e}"))?;
+                    sink.log_on_drop(false);
+                    return Ok(sink);
                 }
             }
         }
     }
-    OutputStream::try_default().map_err(|e| format!("Audio device unavailable: {e}"))
+    let mut sink = DeviceSinkBuilder::open_default_sink()
+        .map_err(|e| format!("Audio device unavailable: {e}"))?;
+    sink.log_on_drop(false);
+    Ok(sink)
 }
 
 enum AudioCmd {
@@ -396,18 +404,16 @@ fn spawn_audio_worker(
     let shared_bg = Arc::clone(&shared);
 
     std::thread::spawn(move || {
-        let mut stream_opt: Option<OutputStream> = None;
-        let mut handle_opt: Option<OutputStreamHandle> = None;
-        let mut sink_opt: Option<Sink> = None;
+        let mut device_sink_opt: Option<MixerDeviceSink> = None;
+        let mut sink_opt: Option<Player> = None;
         let mut current_consumer_stop: Option<Arc<AtomicBool>> = None;
         let mut current_fade_cmd: Option<Arc<AtomicU8>> = None;
         let mut current_frames_pos: Option<Arc<AtomicU64>> = None;
         let mut current_sample_rate: u32 = 44100;
 
         match open_output_stream(device_name.as_deref()) {
-            Ok((stream, handle)) => {
-                stream_opt = Some(stream);
-                handle_opt = Some(handle);
+            Ok(ds) => {
+                device_sink_opt = Some(ds);
             }
             Err(e) => {
                 shared_bg.set_error(Some(e));
@@ -421,11 +427,10 @@ fn spawn_audio_worker(
                     start_pos,
                     start_paused,
                 }) => {
-                    if handle_opt.is_none() {
+                    if device_sink_opt.is_none() {
                         match open_output_stream(device_name.as_deref()) {
-                            Ok((stream, handle)) => {
-                                stream_opt = Some(stream);
-                                handle_opt = Some(handle);
+                            Ok(ds) => {
+                                device_sink_opt = Some(ds);
                             }
                             Err(e) => {
                                 shared_bg.set_error(Some(e));
@@ -470,21 +475,12 @@ fn spawn_audio_worker(
                         }
                     };
 
-                    let Some(handle) = handle_opt.as_ref() else {
+                    let Some(device_sink) = device_sink_opt.as_ref() else {
                         continue;
                     };
-                    let sink = match Sink::try_new(handle) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            shared_bg.set_error(Some(format!("Audio sink error: {e}")));
-                            shared_bg
-                                .state
-                                .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
-                            continue;
-                        }
-                    };
+                    let sink = Player::connect_new(device_sink.mixer());
 
-                    let sr = decoder.sample_rate().max(8000);
+                    let sr = decoder.sample_rate().get().max(8000);
                     let fade_cmd = Arc::new(AtomicU8::new(FADE_CMD_RESET_IN));
                     let start_frames =
                         (start_pos.as_secs_f64() * f64::from(sr)).round() as u64;
@@ -540,11 +536,10 @@ fn spawn_audio_worker(
                     let consumer_stop = Arc::new(AtomicBool::new(false));
                     current_consumer_stop = Some(Arc::clone(&consumer_stop));
 
-                    if handle_opt.is_none() {
+                    if device_sink_opt.is_none() {
                         match open_output_stream(device_name.as_deref()) {
-                            Ok((stream, handle)) => {
-                                stream_opt = Some(stream);
-                                handle_opt = Some(handle);
+                            Ok(ds) => {
+                                device_sink_opt = Some(ds);
                             }
                             Err(e) => {
                                 shared_bg.set_error(Some(e));
@@ -575,23 +570,13 @@ fn spawn_audio_worker(
                         continue;
                     }
 
-                    let Some(handle) = handle_opt.as_ref() else {
+                    let Some(device_sink) = device_sink_opt.as_ref() else {
                         shared_bg.buffering.store(false, Ordering::Release);
                         continue;
                     };
-                    let sink = match Sink::try_new(handle) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            shared_bg.set_error(Some(format!("Audio sink error: {e}")));
-                            shared_bg.buffering.store(false, Ordering::Release);
-                            shared_bg
-                                .state
-                                .store(PlaybackState::Stopped.to_u8(), Ordering::Release);
-                            continue;
-                        }
-                    };
+                    let sink = Player::connect_new(device_sink.mixer());
 
-                    let sr = stream_src.sample_rate().max(8000);
+                    let sr = stream_src.sample_rate().get().max(8000);
                     let fade_cmd = Arc::new(AtomicU8::new(FADE_CMD_RESET_IN));
                     let frames_pos = Arc::new(AtomicU64::new(0));
                     let source = WinampDspSource::new(
@@ -688,8 +673,7 @@ fn spawn_audio_worker(
                     if let Some(sink) = sink_opt.take() {
                         sink.stop();
                     }
-                    drop(handle_opt.take());
-                    drop(stream_opt.take());
+                    drop(device_sink_opt.take());
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1145,11 +1129,11 @@ mod tests {
         remaining: usize,
         sample_rate: u32,
         channels: u16,
-        val: i16,
+        val: f32,
     }
 
     impl Iterator for ConstSource {
-        type Item = i16;
+        type Item = f32;
         fn next(&mut self) -> Option<Self::Item> {
             if self.remaining == 0 {
                 return None;
@@ -1160,14 +1144,14 @@ mod tests {
     }
 
     impl Source for ConstSource {
-        fn current_frame_len(&self) -> Option<usize> {
+        fn current_span_len(&self) -> Option<usize> {
             None
         }
-        fn channels(&self) -> u16 {
-            self.channels
+        fn channels(&self) -> NonZero<u16> {
+            NonZero::new(self.channels.max(1)).unwrap()
         }
-        fn sample_rate(&self) -> u32 {
-            self.sample_rate
+        fn sample_rate(&self) -> NonZero<u32> {
+            NonZero::new(self.sample_rate.max(8000)).unwrap()
         }
         fn total_duration(&self) -> Option<Duration> {
             None
@@ -1189,7 +1173,7 @@ mod tests {
             remaining: 4000,
             sample_rate: 40_000,
             channels: 1,
-            val: 16384, // 0.5 normalized
+            val: 0.5,
         };
         let mut dsp_src = WinampDspSource::new(
             src,
@@ -1217,7 +1201,7 @@ mod tests {
             remaining: 4000,
             sample_rate: 40_000,
             channels: 1,
-            val: 8192,
+            val: 0.25,
         };
         let dsp_fast = WinampDspSource::new(
             src2,
