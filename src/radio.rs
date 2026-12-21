@@ -16,9 +16,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
+use ureq::ResponseExt;
 use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
@@ -107,23 +106,30 @@ pub struct LiveStreamInfo {
 }
 
 fn http_agent() -> ureq::Agent {
-    let builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(15))
-        .user_agent(USER_AGENT)
-        .redirects(6);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let builder = {
-        static NATIVE_TLS: OnceLock<Option<Arc<ureq::native_tls::TlsConnector>>> = OnceLock::new();
-        let tls = NATIVE_TLS
-            .get_or_init(|| ureq::native_tls::TlsConnector::new().ok().map(Arc::new));
-        if let Some(connector) = tls {
-            builder.tls_connector(connector.clone())
-        } else {
-            builder
-        }
-    };
-    builder.build()
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .user_agent(USER_AGENT)
+        .max_redirects(6)
+        .tls_config(tls)
+        .build()
+        .into()
+}
+
+fn resp_header_str<'a>(resp: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
 // ============================================================================
@@ -180,7 +186,7 @@ pub fn fetch_recommended_directory() -> Result<Vec<RadioStation>, String> {
         let url = format!("{RECOMMENDED_RAW_BASE}{file_name}");
         handles.push(std::thread::spawn(move || {
             let resp = agent.get(&url).call().ok()?;
-            let body = resp.into_string().ok()?;
+            let body = resp.into_body().read_to_string().ok()?;
             Some(parse_radio_m3u(&body, fallback_genre, false))
         }));
     }
@@ -205,7 +211,8 @@ pub fn fetch_recommended_directory() -> Result<Vec<RadioStation>, String> {
             .call()
             .map_err(|e| format!("Failed to update radio list: {e}"))?;
         let body = resp
-            .into_string()
+            .into_body()
+            .read_to_string()
             .map_err(|e| format!("Failed to read radio list: {e}"))?;
         combined = parse_radio_m3u(&body, "Radio", false);
     }
@@ -238,10 +245,16 @@ pub fn import_stations_from_url(raw_url: &str, custom_name: Option<&str>) -> Res
             .get(url)
             .call()
             .map_err(|e| format!("Cannot fetch URL: {e}"))?;
-        let ct = resp.content_type().to_ascii_lowercase();
+        let ct = resp_header_str(&resp, "content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if ct.starts_with("text/") || ct.contains("mpegurl") || ct.contains("scpls") || looks_like_list {
             let mut body = String::new();
-            let _ = resp.into_reader().take(512 * 1024).read_to_string(&mut body);
+            let _ = resp
+                .into_body()
+                .into_reader()
+                .take(512 * 1024)
+                .read_to_string(&mut body);
             if !is_hls_playlist(&body) {
                 let parsed = parse_any_playlist_text(&body, "Custom", true);
                 if !parsed.is_empty() {
@@ -489,23 +502,23 @@ fn open_http_or_icy_stream(
     let agent = http_agent();
     let call_res = agent
         .get(url)
-        .set("Icy-MetaData", "1")
-        .set("Accept", "*/*")
+        .header("Icy-MetaData", "1")
+        .header("Accept", "*/*")
         .call();
 
     match call_res {
         Ok(resp) => {
-            let final_url = resp.get_url().to_string();
-            let ct = resp.content_type().to_ascii_lowercase();
-            let icy_name = resp.header("icy-name").map(|s| s.trim().to_string());
-            let icy_genre = resp.header("icy-genre").map(|s| s.trim().to_string());
-            let icy_br = resp
-                .header("icy-br")
+            let final_url = resp.get_uri().to_string();
+            let ct = resp_header_str(&resp, "content-type")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let icy_name = resp_header_str(&resp, "icy-name").map(|s| s.trim().to_string());
+            let icy_genre = resp_header_str(&resp, "icy-genre").map(|s| s.trim().to_string());
+            let icy_br = resp_header_str(&resp, "icy-br")
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .unwrap_or(0);
-            let icy_url = resp.header("icy-url").map(|s| s.trim().to_string());
-            let metaint = resp
-                .header("icy-metaint")
+            let icy_url = resp_header_str(&resp, "icy-url").map(|s| s.trim().to_string());
+            let metaint = resp_header_str(&resp, "icy-metaint")
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(0);
 
@@ -517,7 +530,11 @@ fn open_http_or_icy_stream(
 
             if is_pls {
                 let mut body = String::new();
-                let _ = resp.into_reader().take(64 * 1024).read_to_string(&mut body);
+                let _ = resp
+                    .into_body()
+                    .into_reader()
+                    .take(64 * 1024)
+                    .read_to_string(&mut body);
                 if let Some((_, target)) = parse_pls_entries(&body).into_iter().next() {
                     return open_http_or_icy_stream(&target, info, stop_flag, depth + 1);
                 }
@@ -526,7 +543,11 @@ fn open_http_or_icy_stream(
 
             if is_m3u {
                 let mut body = String::new();
-                let _ = resp.into_reader().take(128 * 1024).read_to_string(&mut body);
+                let _ = resp
+                    .into_body()
+                    .into_reader()
+                    .take(128 * 1024)
+                    .read_to_string(&mut body);
                 if is_hls_playlist(&body) {
                     let hls = HlsStreamReader::new(
                         final_url.clone(),
@@ -569,7 +590,7 @@ fn open_http_or_icy_stream(
                 }
             }
 
-            let raw_reader: Box<dyn Read + Send> = Box::new(resp.into_reader());
+            let raw_reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
             let reader: Box<dyn Read + Send> = if metaint > 0 {
                 Box::new(IcyStreamReader::new(raw_reader, metaint, Arc::clone(info)))
             } else {
@@ -780,7 +801,8 @@ impl HlsStreamReader {
                 .call()
                 .map_err(|e| format!("HLS variant fetch failed: {e}"))?;
             let body = resp
-                .into_string()
+                .into_body()
+                .read_to_string()
                 .map_err(|e| format!("HLS variant read failed: {e}"))?;
             (variant_url, body)
         } else {
@@ -856,7 +878,7 @@ impl HlsStreamReader {
                 std::thread::sleep(Duration::from_millis(50));
             }
             if let Ok(resp) = self.agent.get(&self.media_playlist_url).call() {
-                if let Ok(body) = resp.into_string() {
+                if let Ok(body) = resp.into_body().read_to_string() {
                     self.ingest_media_playlist(&body);
                 }
             }
@@ -871,7 +893,8 @@ impl HlsStreamReader {
             .call()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let mut raw = Vec::new();
-        resp.into_reader()
+        resp.into_body()
+            .into_reader()
             .take(8 * 1024 * 1024)
             .read_to_end(&mut raw)?;
 
