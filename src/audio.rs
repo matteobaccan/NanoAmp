@@ -721,6 +721,7 @@ pub struct AudioEngine {
     current_path: Option<PathBuf>,
     current_stream_station: Option<RadioStation>,
     active_radio_feed: Option<Arc<LiveRadioFeed>>,
+    next_feed_id: u64,
     live_info: Option<Arc<Mutex<LiveStreamInfo>>>,
     recorder: Arc<Mutex<RadioRecorder>>,
     was_buffering: bool,
@@ -749,6 +750,7 @@ impl AudioEngine {
             current_path: None,
             current_stream_station: None,
             active_radio_feed: None,
+            next_feed_id: 1,
             live_info: None,
             recorder: Arc::new(Mutex::new(RadioRecorder::new())),
             was_buffering: false,
@@ -889,6 +891,12 @@ impl AudioEngine {
     }
 
     pub fn play_stream(&mut self, station: &RadioStation) -> Result<(), String> {
+        let is_station_switch = self.active_radio_feed.is_some();
+        let feed_id = self.next_feed_id;
+        self.next_feed_id = self.next_feed_id.wrapping_add(1).max(1);
+        if let Ok(mut rec) = self.recorder.lock() {
+            rec.begin_stream_feed(feed_id, is_station_switch);
+        }
         self.cancel_active_stream();
         self.current_path = None;
         self.current_stream_station = Some(station.clone());
@@ -909,6 +917,7 @@ impl AudioEngine {
             station.url.clone(),
             Arc::clone(&info),
             Arc::clone(&self.recorder),
+            feed_id,
         );
         self.live_info = Some(info);
         self.active_radio_feed = Some(Arc::clone(&feed));

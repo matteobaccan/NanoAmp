@@ -1098,6 +1098,8 @@ struct ActiveRecFile {
     track_title: Option<String>,
     ext: String,
     synced: bool,
+    is_by_track: bool,
+    is_partial: bool,
 }
 
 struct BufferedAudioFrame {
@@ -1582,6 +1584,8 @@ pub struct RadioRecorder {
     active_file: Option<ActiveRecFile>,
     auto_buf: Option<AutoSplitBuffer>,
     pending_delay: Option<PendingDelaySplit>,
+    active_feed_id: Option<u64>,
+    next_file_partial: bool,
     files_saved: u32,
     last_error: Option<String>,
 }
@@ -1600,6 +1604,8 @@ impl RadioRecorder {
             active_file: None,
             auto_buf: None,
             pending_delay: None,
+            active_feed_id: None,
+            next_file_partial: false,
             files_saved: 0,
             last_error: None,
         }
@@ -1609,8 +1615,55 @@ impl RadioRecorder {
         self.finish_current_file();
         self.settings = Some(settings);
         self.enabled = true;
+        self.next_file_partial = false;
         self.files_saved = 0;
         self.last_error = None;
+    }
+
+    /// Registers a newly spawned radio feed ID. When switching stations while recording,
+    /// immediately finalizes & renames the outgoing song with ` - partial` and flags the
+    /// incoming song on the new station as ` - partial`, while ignoring any late trailing
+    /// chunks from the superseded feed thread.
+    pub fn begin_stream_feed(&mut self, feed_id: u64, is_station_switch: bool) {
+        self.active_feed_id = Some(feed_id);
+        if is_station_switch && self.enabled {
+            self.finish_current_file_inner(false, true);
+            self.next_file_partial = true;
+        }
+    }
+
+    pub fn on_feed_audio_bytes(
+        &mut self,
+        feed_id: u64,
+        bytes: &[u8],
+        ext: &str,
+        station_name: &str,
+        station_genre: Option<&str>,
+        now_playing: Option<&str>,
+        bitrate_kbps: u32,
+    ) {
+        if let Some(expected) = self.active_feed_id {
+            if expected != feed_id {
+                return;
+            }
+        }
+        self.on_audio_bytes(
+            bytes,
+            ext,
+            station_name,
+            station_genre,
+            now_playing,
+            bitrate_kbps,
+        );
+    }
+
+    pub fn finish_feed(&mut self, feed_id: u64) {
+        if let Some(expected) = self.active_feed_id {
+            if expected != feed_id {
+                return;
+            }
+        }
+        self.finish_current_file();
     }
 
     pub fn update_settings(&mut self, settings: RadioRecordSettings) {
@@ -1687,7 +1740,8 @@ impl RadioRecorder {
 
     pub fn stop(&mut self) {
         self.enabled = false;
-        self.finish_current_file_inner(true);
+        self.next_file_partial = false;
+        self.finish_current_file_inner(true, false);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1753,13 +1807,21 @@ impl RadioRecorder {
             .map(|cur| cur.station_name != station_name || cur.ext != ext)
             .unwrap_or(false);
         if self.active_file.is_none() || station_or_codec_changed {
-            self.finish_current_file();
+            if station_or_codec_changed {
+                self.finish_current_file_inner(false, true);
+                self.next_file_partial = true;
+            } else {
+                self.finish_current_file();
+            }
+            let incoming_partial = self.next_file_partial;
+            self.next_file_partial = false;
             if let Err(err) = self.open_new_file(
                 &settings,
                 ext,
                 station_name,
                 station_genre.map(ToString::to_string),
                 clean_title.clone(),
+                incoming_partial,
             ) {
                 self.last_error = Some(err);
                 self.enabled = false;
@@ -1791,6 +1853,7 @@ impl RadioRecorder {
                         station_name,
                         station_genre.map(ToString::to_string),
                         clean_title,
+                        false,
                     ) {
                         self.last_error = Some(err);
                         self.enabled = false;
@@ -1876,14 +1939,21 @@ impl RadioRecorder {
                     let is_untitled_opening_stub =
                         cur_title_now.is_none() && (cur_bytes_now + pre_bytes) < 64 * 1024;
                     if is_untitled_opening_stub {
-                        // Replace brief pre-metadata opening file while keeping buffered frames!
-                        self.finish_current_file_only(false);
+                        // Replace brief pre-metadata opening file while keeping buffered frames
+                        // and carrying over any `partial` flag from a station switch!
+                        let carry_partial = self
+                            .active_file
+                            .as_ref()
+                            .map(|c| c.is_partial)
+                            .unwrap_or(false);
+                        self.finish_current_file_only(false, false);
                         if let Err(err) = self.open_new_file(
                             &settings,
                             ext,
                             station_name,
                             station_genre.map(ToString::to_string),
                             Some(new_t.clone()),
+                            carry_partial,
                         ) {
                             self.last_error = Some(err);
                             self.enabled = false;
@@ -1949,6 +2019,12 @@ impl RadioRecorder {
                     if is_untitled_opening_stub
                         || matches!(settings.split_mode, RadioSplitMode::DelaySecs(0))
                     {
+                        let carry_partial = is_untitled_opening_stub
+                            && self
+                                .active_file
+                                .as_ref()
+                                .map(|c| c.is_partial)
+                                .unwrap_or(false);
                         self.finish_current_file();
                         if let Err(err) = self.open_new_file(
                             &settings,
@@ -1956,6 +2032,7 @@ impl RadioRecorder {
                             station_name,
                             station_genre.map(ToString::to_string),
                             Some(new_t.clone()),
+                            carry_partial,
                         ) {
                             self.last_error = Some(err);
                             self.enabled = false;
@@ -1980,13 +2057,14 @@ impl RadioRecorder {
                     if split_off > 0 {
                         self.write_bytes_to_active(&bytes[..split_off], ext, can_split_codec);
                     }
-                    self.finish_current_file_only(false);
+                    self.finish_current_file_only(false, false);
                     if let Err(err) = self.open_new_file(
                         &settings,
                         ext,
                         station_name,
                         station_genre.map(ToString::to_string),
                         Some(delay.next_title),
+                        false,
                     ) {
                         self.last_error = Some(err);
                         self.enabled = false;
@@ -2024,13 +2102,14 @@ impl RadioRecorder {
         if !old_bytes.is_empty() {
             self.write_bytes_to_active(&old_bytes, ext, can_split_codec);
         }
-        self.finish_current_file_only(sync_tag);
+        self.finish_current_file_only(sync_tag, false);
         if let Err(err) = self.open_new_file(
             settings,
             ext,
             station_name,
             station_genre.map(ToString::to_string),
             Some(next_title),
+            false,
         ) {
             self.last_error = Some(err);
             self.enabled = false;
@@ -2055,13 +2134,14 @@ impl RadioRecorder {
         let Some(delay) = self.pending_delay.take() else {
             return;
         };
-        self.finish_current_file_only(false);
+        self.finish_current_file_only(false, false);
         if let Err(err) = self.open_new_file(
             settings,
             ext,
             station_name,
             station_genre.map(ToString::to_string),
             Some(delay.next_title),
+            false,
         ) {
             self.last_error = Some(err);
             self.enabled = false;
@@ -2108,22 +2188,28 @@ impl RadioRecorder {
         station_name: &str,
         station_genre: Option<String>,
         track_title: Option<String>,
+        is_partial: bool,
     ) -> Result<(), String> {
         if let Err(e) = std::fs::create_dir_all(&settings.output_dir) {
             return Err(format!("Cannot create recording folder: {e}"));
         }
         let safe_station = sanitize_filename_component(station_name, "Radio", 64);
         let can_split_codec = matches!(ext, "mp3" | "aac");
-        let base_name = match settings.mode {
-            RadioRecordMode::ByTrack if can_split_codec => {
-                if let Some(title) = &track_title {
-                    let safe_title = sanitize_filename_component(title, "Track", 96);
-                    format!("{safe_station} - {safe_title}")
-                } else {
-                    format!("{safe_station} - {}", format_local_timestamp())
-                }
+        let is_by_track = can_split_codec && settings.mode == RadioRecordMode::ByTrack;
+        let partial_suffix = if is_by_track && is_partial {
+            " - partial"
+        } else {
+            ""
+        };
+        let base_name = if is_by_track {
+            if let Some(title) = &track_title {
+                let safe_title = sanitize_filename_component(title, "Track", 96);
+                format!("{safe_station} - {safe_title}{partial_suffix}")
+            } else {
+                format!("{safe_station} - {}{partial_suffix}", format_local_timestamp())
             }
-            _ => format!("{safe_station} - {}", format_local_timestamp()),
+        } else {
+            format!("{safe_station} - {}", format_local_timestamp())
         };
 
         let path = unique_output_path(&settings.output_dir, &base_name, ext);
@@ -2150,16 +2236,18 @@ impl RadioRecorder {
             track_title,
             ext: ext.to_string(),
             synced: !can_split_codec,
+            is_by_track,
+            is_partial: is_by_track && is_partial,
         });
         self.last_error = None;
         Ok(())
     }
 
     pub fn finish_current_file(&mut self) {
-        self.finish_current_file_inner(false);
+        self.finish_current_file_inner(false, false);
     }
 
-    fn finish_current_file_inner(&mut self, sync_tag: bool) {
+    fn finish_current_file_inner(&mut self, sync_tag: bool, mark_partial: bool) {
         self.pending_delay = None;
         if let Some(mut ab) = self.auto_buf.take() {
             let ext = ab.ext.clone();
@@ -2180,7 +2268,8 @@ impl RadioRecorder {
                     if !old_bytes.is_empty() {
                         self.write_bytes_to_active(&old_bytes, &ext, can_split_codec);
                     }
-                    self.finish_current_file_only(sync_tag);
+                    // The previous track finished cleanly at the split; only the interrupted tail is partial.
+                    self.finish_current_file_only(sync_tag, false);
                     let new_bytes = ab.flush_all();
                     if self
                         .open_new_file(
@@ -2189,6 +2278,7 @@ impl RadioRecorder {
                             &station_name,
                             station_genre,
                             Some(next_title),
+                            mark_partial,
                         )
                         .is_ok()
                     {
@@ -2200,10 +2290,10 @@ impl RadioRecorder {
                 self.write_bytes_to_active(&all_bytes, &ext, can_split_codec);
             }
         }
-        self.finish_current_file_only(sync_tag);
+        self.finish_current_file_only(sync_tag, mark_partial);
     }
 
-    fn finish_current_file_only(&mut self, sync_tag: bool) {
+    fn finish_current_file_only(&mut self, sync_tag: bool, mark_partial: bool) {
         let Some(mut cur) = self.active_file.take() else {
             return;
         };
@@ -2216,21 +2306,46 @@ impl RadioRecorder {
             return;
         }
 
+        let final_path = if mark_partial && cur.is_by_track && !cur.is_partial {
+            rename_file_as_partial(&cur.path, &cur.ext)
+        } else {
+            cur.path
+        };
+
         self.files_saved += 1;
 
         if cur.ext == "mp3" {
-            let path = cur.path;
             let station = cur.station_name;
             let genre = cur.station_genre;
             let title = cur.track_title;
             if sync_tag {
-                let _ = tag_recorded_mp3(&path, &station, genre.as_deref(), title.as_deref());
+                let _ = tag_recorded_mp3(&final_path, &station, genre.as_deref(), title.as_deref());
             } else {
                 std::thread::spawn(move || {
-                    let _ = tag_recorded_mp3(&path, &station, genre.as_deref(), title.as_deref());
+                    let _ =
+                        tag_recorded_mp3(&final_path, &station, genre.as_deref(), title.as_deref());
                 });
             }
         }
+    }
+}
+
+fn rename_file_as_partial(path: &Path, ext: &str) -> PathBuf {
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return path.to_path_buf();
+    };
+    if stem.ends_with(" - partial") {
+        return path.to_path_buf();
+    }
+    let new_base = format!("{stem} - partial");
+    let target = unique_output_path(parent, &new_base, ext);
+    if std::fs::rename(path, &target).is_ok() {
+        target
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -2671,6 +2786,7 @@ impl BufferedStreamReader {
         stop_flag: Arc<AtomicBool>,
         info: Arc<Mutex<LiveStreamInfo>>,
         recorder: Option<Arc<Mutex<RadioRecorder>>>,
+        feed_id: u64,
         stream_ext: &'static str,
     ) -> Self {
         let state = Arc::new((
@@ -2729,7 +2845,8 @@ impl BufferedStreamReader {
                                 })
                                 .unwrap_or_default();
                             if let Ok(mut rec) = rec_arc.lock() {
-                                rec.on_audio_bytes(
+                                rec.on_feed_audio_bytes(
+                                    feed_id,
                                     &chunk[..n],
                                     stream_ext,
                                     &station_name,
@@ -2756,7 +2873,7 @@ impl BufferedStreamReader {
             }
             if let Some(rec_arc) = &recorder {
                 if let Ok(mut rec) = rec_arc.lock() {
-                    rec.finish_current_file();
+                    rec.finish_feed(feed_id);
                 }
             }
             let (lock, cvar) = &*state_bg;
@@ -2838,6 +2955,16 @@ pub fn open_live_stream_source(
     stop_flag: Arc<AtomicBool>,
     recorder: Option<Arc<Mutex<RadioRecorder>>>,
 ) -> Result<SymphoniaStreamSource, String> {
+    open_live_stream_source_with_feed(url, info, stop_flag, recorder, 0)
+}
+
+fn open_live_stream_source_with_feed(
+    url: &str,
+    info: Arc<Mutex<LiveStreamInfo>>,
+    stop_flag: Arc<AtomicBool>,
+    recorder: Option<Arc<Mutex<RadioRecorder>>>,
+    feed_id: u64,
+) -> Result<SymphoniaStreamSource, String> {
     let opened = open_http_or_icy_stream(url, &info, &stop_flag, 0)?;
     let stream_ext = infer_stream_extension(&opened.content_type, &opened.final_url);
     let buffered = BufferedStreamReader::spawn(
@@ -2845,6 +2972,7 @@ pub fn open_live_stream_source(
         Arc::clone(&stop_flag),
         Arc::clone(&info),
         recorder,
+        feed_id,
         stream_ext,
     );
 
@@ -3043,6 +3171,7 @@ impl LiveRadioFeed {
         url: String,
         info: Arc<Mutex<LiveStreamInfo>>,
         recorder: Arc<Mutex<RadioRecorder>>,
+        feed_id: u64,
     ) -> Arc<Self> {
         let pcm = Arc::new((
             Mutex::new(PcmRingState {
@@ -3060,11 +3189,12 @@ impl LiveRadioFeed {
         let pcm_bg = Arc::clone(&pcm);
         let stop_bg = Arc::clone(&stop_flag);
         std::thread::spawn(move || {
-            let mut src = match open_live_stream_source(
+            let mut src = match open_live_stream_source_with_feed(
                 &url,
                 Arc::clone(&info),
                 Arc::clone(&stop_bg),
                 Some(recorder),
+                feed_id,
             ) {
                 Ok(s) => s,
                 Err(e) => {
@@ -3697,6 +3827,69 @@ mod tests {
         assert_eq!(out2.next(), Some(-0.5));
         feed.stop();
         assert!(feed.is_stopped());
+    }
+
+    #[test]
+    fn recorder_marks_outgoing_and_incoming_songs_partial_on_station_switch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nanoamp_partial_switch_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let mut chunk = Vec::with_capacity(417 * 15);
+        for _ in 0..15 {
+            chunk.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            chunk.extend_from_slice(&[0u8; 413]);
+        }
+
+        let mut rec = RadioRecorder::new();
+        rec.start(RadioRecordSettings {
+            output_dir: tmp.clone(),
+            mode: RadioRecordMode::ByTrack,
+            max_mins: 0,
+            split_mode: RadioSplitMode::DelaySecs(0),
+        });
+
+        // Feed 1 (Radio A): Song One playing
+        rec.begin_stream_feed(1, false);
+        rec.on_feed_audio_bytes(1, &chunk, "mp3", "Radio A", None, Some("Song One"), 128);
+
+        // Switch to Feed 2 (Radio B) while REC is active!
+        rec.begin_stream_feed(2, true);
+        // Any late trailing chunk or finish from old Feed 1 must be ignored
+        rec.on_feed_audio_bytes(1, &chunk, "mp3", "Radio A", None, Some("Song One"), 128);
+        rec.finish_feed(1);
+
+        // Radio B initially connects with no title for a moment, then announces Song Two (still partial!)
+        rec.on_feed_audio_bytes(2, &chunk[..417 * 2], "mp3", "Radio B", None, None, 128);
+        rec.on_feed_audio_bytes(2, &chunk, "mp3", "Radio B", None, Some("Song Two"), 128);
+
+        // Next song on Radio B (Song Three) starts cleanly from the beginning -> NOT partial!
+        rec.on_feed_audio_bytes(2, &chunk, "mp3", "Radio B", None, Some("Song Three"), 128);
+        rec.stop();
+
+        assert!(
+            tmp.join("Radio A - Song One - partial.mp3").exists(),
+            "Outgoing song on Radio A should be renamed with ' - partial'"
+        );
+        assert!(
+            !tmp.join("Radio A - Song One.mp3").exists(),
+            "Non-partial outgoing filename should no longer exist"
+        );
+        assert!(
+            tmp.join("Radio B - Song Two - partial.mp3").exists(),
+            "Incoming first song on Radio B should have ' - partial'"
+        );
+        assert!(
+            tmp.join("Radio B - Song Three.mp3").exists(),
+            "Subsequent full song on Radio B must NOT have ' - partial'"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
