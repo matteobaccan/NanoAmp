@@ -9,6 +9,7 @@ on:
       - "assets/icon-64.png"
       - "assets/nanoamp.ico"
       - "assets/social-preview.png"
+      - "assets/recommended-radio-streams.m3u"
       - "assets/screenshots/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -33,7 +34,7 @@ jobs:
         run: |
           mkdir -p _site/assets/screenshots
           cp -r site/* _site/
-          cp assets/logo.png assets/icon-64.png assets/nanoamp.ico assets/social-preview.png _site/assets/
+          cp assets/logo.png assets/icon-64.png assets/nanoamp.ico assets/social-preview.png assets/recommended-radio-streams.m3u _site/assets/
           cp assets/screenshots/*.png _site/assets/screenshots/
           touch _site/.nojekyll
 

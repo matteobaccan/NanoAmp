@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="nanoamp">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NanoAmp Web Player — Browser Audio &amp; Internet Radio Deck</title>
+  <meta name="description" content="Try NanoAmp directly in your browser: real Web Audio 10-band EQ, 20-band FFT spectrum & oscilloscope, drag-and-drop MP3/FLAC/WAV playback, and HTTPS Internet Radio via Curated + RadioBrowser." />
+  <meta name="author" content="Matteo Baccan" />
+  <meta name="theme-color" content="#0b0f14" />
+  <link rel="icon" type="image/png" href="assets/icon-64.png" />
+  <link rel="shortcut icon" href="assets/nanoamp.ico" />
+  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="player.css?v=1" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="index.html" aria-label="Back to NanoAmp Home">
+        <img src="assets/icon-64.png" alt="NanoAmp Logo" class="brand-icon" width="28" height="28" />
+        <span class="brand-name">NANOAMP</span>
+        <span class="led-pill led-cyan">WEB DECK</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Web player navigation">
+        <a href="index.html" data-i18n="nav_home">← Overview</a>
+        <a href="index.html#download" data-i18n="nav_desktop">Download Mono-EXE</a>
+      </nav>
+
+      <div class="topbar-controls">
+        <button type="button" class="ctrl-pill" id="skin-toggle" title="Switch NanoAmp / Classic Winamp skin">
+          <span class="dot"></span><span id="skin-label">NANO</span>
+        </button>
+        <button type="button" class="ctrl-pill" id="lang-toggle" title="Switch English / Italiano">
+          <span id="lang-label">EN</span>
+        </button>
+        <a class="btn-github-mini" href="https://github.com/matteobaccan/NanoAmp/releases" target="_blank" rel="noopener noreferrer">
+          Releases ↗
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="webplayer-main">
+    <div class="container webplayer-shell">
+
+      <!-- 1. Main NanoAmp Hardware Deck -->
+      <section class="metal-module deck-module" id="drop-zone">
+        <span class="screw tl" aria-hidden="true"></span>
+        <span class="screw tr" aria-hidden="true"></span>
+        <span class="screw bl" aria-hidden="true"></span>
+        <span class="screw br" aria-hidden="true"></span>
+
+        <div class="module-titlebar">
+          <span class="titlebar-text">NANOAMP WEB // HTML5 + WEB AUDIO 10-BAND DSP</span>
+          <span class="titlebar-stripes" aria-hidden="true"></span>
+          <span class="titlebar-badges">
+            <button type="button" class="deck-led-btn active" id="toggle-eq-btn">EQ</button>
+            <span class="led-pill led-green" id="audio-mode-badge">READY</span>
+          </span>
+        </div>
+
+        <div class="deck-top">
+          <!-- Compact Top-Left LCD: Digital Clock + Real FFT Spectrum / Oscilloscope -->
+          <div class="deck-lcd-vis" id="vis-box" title="Click visualizer to cycle Spectrum / Oscilloscope / Off">
+            <div class="deck-clock" id="clock-display" title="Click to toggle elapsed / remaining">00:00</div>
+            <canvas id="player-vis" width="164" height="62" aria-label="Real-time audio visualizer"></canvas>
+            <span class="vis-tag" id="vis-mode-tag">SPEC</span>
+          </div>
+
+          <!-- Center Display: Marquee, Badges, Seekbar, Volume & Speed -->
+          <div class="deck-center">
+            <div class="deck-marquee-box">
+              <div class="deck-marquee-text" id="marquee-text">
+                NANOAMP WEB DECK — Select a live HTTPS Radio below or Drop local MP3 / FLAC / WAV files here
+              </div>
+            </div>
+
+            <div class="deck-meta-row">
+              <span class="deck-badge badge-green" id="badge-codec">IDLE</span>
+              <span class="deck-badge badge-cyan" id="badge-extra">44.1 kHz</span>
+              <span class="deck-badge badge-amber" id="badge-status" hidden>DIRECT</span>
+              <div class="deck-right-controls">
+                <label class="deck-vol-wrap" for="volume-slider">
+                  <span class="vol-lbl">VOL</span>
+                  <input type="range" id="volume-slider" min="0" max="100" value="85" />
+                  <span class="vol-val" id="volume-val">85%</span>
+                </label>
+                <button type="button" class="bevel-btn speed-btn" id="speed-btn" title="Playback speed (local files)">1.0x</button>
+              </div>
+            </div>
+
+            <div class="deck-seek-row">
+              <input type="range" id="seek-slider" min="0" max="1000" value="0" disabled />
+              <span class="seek-dur" id="duration-display">00:00</span>
+            </div>
+          </div>
+
+          <!-- Right Cover / ON AIR Box -->
+          <div class="deck-cover-box" id="cover-box">
+            <img id="cover-img" alt="Cover art" hidden />
+            <div class="cover-placeholder" id="cover-placeholder">
+              <div class="on-air-ring r1"></div>
+              <div class="on-air-ring r2"></div>
+              <div class="on-air-dot"></div>
+              <span id="cover-label">NANO</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Transport Bar -->
+        <div class="deck-transport">
+          <div class="transport-group">
+            <button type="button" class="bevel-btn t-btn" id="btn-prev" title="Previous">|◀</button>
+            <button type="button" class="bevel-btn t-btn" id="btn-play" title="Play (Space)">▶</button>
+            <button type="button" class="bevel-btn t-btn" id="btn-pause" title="Pause">||</button>
+            <button type="button" class="bevel-btn t-btn" id="btn-stop" title="Stop">■</button>
+            <button type="button" class="bevel-btn t-btn" id="btn-next" title="Next">▶|</button>
+          </div>
+
+          <div class="transport-group">
+            <label class="bevel-btn file-btn" for="file-input" data-i18n="btn_add_files">+ FILES</label>
+            <input type="file" id="file-input" accept="audio/*,.mp3,.flac,.wav,.ogg,.m4a,.aac,.opus" multiple hidden />
+          </div>
+
+          <div class="transport-group transport-right">
+            <button type="button" class="deck-led-btn" id="btn-shuffle">SHUFFLE</button>
+            <button type="button" class="deck-led-btn" id="btn-repeat">REP: OFF</button>
+            <button type="button" class="deck-led-btn" id="btn-fav-only">★ FAV (0)</button>
+          </div>
+        </div>
+
+        <div class="drop-banner" id="drop-banner" hidden data-i18n="drop_hint">
+          DROP AUDIO FILES TO ADD TO PLAYLIST
+        </div>
+      </section>
+
+      <!-- 2. Real 10-Band Web Audio Equalizer -->
+      <section class="metal-module eq-module" id="eq-module">
+        <span class="screw tl" aria-hidden="true"></span>
+        <span class="screw tr" aria-hidden="true"></span>
+        <span class="screw bl" aria-hidden="true"></span>
+        <span class="screw br" aria-hidden="true"></span>
+
+        <div class="module-titlebar">
+          <span class="titlebar-text">NANOAMP EQUALIZER // 10-BAND WEB AUDIO BIQUAD</span>
+          <span class="titlebar-stripes" aria-hidden="true"></span>
+          <span class="titlebar-badges">
+            <button type="button" class="deck-led-btn" id="eq-enable-btn">EQ: OFF</button>
+            <select id="eq-preset-select" class="winamp-select" aria-label="EQ Preset"></select>
+            <button type="button" class="bevel-btn mini-btn" id="eq-reset-btn">RESET</button>
+          </span>
+        </div>
+
+        <div class="eq-body" id="eq-sliders">
+          <!-- Populated dynamically by player.js (Preamp + 10 ISO bands) -->
+        </div>
+      </section>
+
+      <!-- 3. Internet Radio (Curated + RadioBrowser Online) & Local Files Playlist -->
+      <section class="metal-module list-module">
+        <span class="screw tl" aria-hidden="true"></span>
+        <span class="screw tr" aria-hidden="true"></span>
+        <span class="screw bl" aria-hidden="true"></span>
+        <span class="screw br" aria-hidden="true"></span>
+
+        <div class="module-titlebar">
+          <span class="titlebar-text" id="list-title">NANOAMP INTERNET RADIO [HTTPS]</span>
+          <span class="titlebar-stripes" aria-hidden="true"></span>
+          <span class="titlebar-badges">
+            <button type="button" class="deck-led-btn active" id="tab-radio-btn" data-i18n="tab_radio">RADIO</button>
+            <button type="button" class="deck-led-btn" id="tab-files-btn" data-i18n="tab_files">FILES</button>
+          </span>
+        </div>
+
+        <!-- Radio Toolbar -->
+        <div class="panel-controls" id="radio-controls">
+          <div class="ctrl-row">
+            <button type="button" class="deck-led-btn active" id="src-curated-btn" data-i18n="src_curated">CURATED</button>
+            <button type="button" class="deck-led-btn" id="src-online-btn" data-i18n="src_online">ONLINE (50K+)</button>
+            <input type="text" id="radio-search-input" class="winamp-input" placeholder="Search stations or #tag..." />
+            <button type="button" class="bevel-btn mini-btn" id="radio-search-btn" hidden data-i18n="btn_search">SEARCH</button>
+            <select id="radio-genre-select" class="winamp-select" aria-label="Genre filter"></select>
+          </div>
+
+          <div class="ctrl-row online-row" id="online-filter-row" hidden>
+            <div class="quality-pills">
+              <button type="button" class="deck-led-btn active" data-quality="all" data-i18n="qual_all">ALL</button>
+              <button type="button" class="deck-led-btn" data-quality="hq">HQ 192+</button>
+              <button type="button" class="deck-led-btn" data-quality="flac">FLAC</button>
+            </div>
+            <div class="online-selects">
+              <select id="online-country-select" class="winamp-select" aria-label="Country"></select>
+              <select id="online-order-select" class="winamp-select" aria-label="Sort order">
+                <option value="clickcount">Popular</option>
+                <option value="votes">Votes</option>
+                <option value="bitrate">Bitrate</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="ctrl-row custom-url-row">
+            <input type="url" id="custom-url-input" class="winamp-input" placeholder="https://... custom HTTPS stream URL" />
+            <button type="button" class="bevel-btn mini-btn" id="custom-url-add">+ PLAY / ADD</button>
+          </div>
+        </div>
+
+        <!-- Local Files Toolbar -->
+        <div class="panel-controls" id="files-controls" hidden>
+          <div class="ctrl-row">
+            <input type="text" id="files-search-input" class="winamp-input" placeholder="Filter loaded local tracks..." />
+            <label class="bevel-btn mini-btn" for="file-input" data-i18n="btn_add_files">+ FILES</label>
+            <button type="button" class="bevel-btn mini-btn" id="files-clear-btn" data-i18n="btn_clear">CLEAR</button>
+          </div>
+        </div>
+
+        <!-- Scrollable LCD Track/Station List -->
+        <div class="lcd-list-box" id="list-box" role="listbox" aria-label="Stations and tracks"></div>
+
+        <div class="status-bar">
+          <span id="status-msg">Ready — click any station to play</span>
+          <span class="status-note" data-i18n="https_note">Browser mode plays HTTPS streams &amp; local files.</span>
+        </div>
+      </section>
+
+      <!-- 4. Desktop Mono-EXE Upgrade Callout -->
+      <section class="metal-module desktop-callout">
+        <span class="screw tl" aria-hidden="true"></span>
+        <span class="screw tr" aria-hidden="true"></span>
+        <span class="screw bl" aria-hidden="true"></span>
+        <span class="screw br" aria-hidden="true"></span>
+        <div class="callout-inner">
+          <div>
+            <h2 data-i18n="callout_title">Want Lossless ● REC, HTTP/SHOUTcast/HLS &amp; AI Prompt / C2PA Inspection?</h2>
+            <p data-i18n="callout_desc">
+              Browsers restrict HTTP streams, raw ICY metadata, and direct disk recording. Download the standalone ~6.5 MB Rust Mono-EXE for Windows, Linux, and macOS with zero dependencies.
+            </p>
+          </div>
+          <a class="btn btn-primary" href="https://github.com/matteobaccan/NanoAmp/releases" target="_blank" rel="noopener noreferrer" data-i18n="callout_cta">
+            Download Desktop NanoAmp ↗
+          </a>
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <script src="player.js?v=1"></script>
+</body>
+</html>

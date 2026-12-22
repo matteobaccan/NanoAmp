@@ -205,6 +205,7 @@
       nav_ai: "AI & C2PA",
       nav_shortcuts: "Shortcuts",
       nav_download: "Download",
+      nav_webplayer: "▶ Web Player",
       badge_mono: "Single Mono-EXE (~6.4 MB)",
       badge_deps: "Zero External Dependencies",
       badge_cpu: "No Dedicated GPU Needed",
@@ -213,6 +214,7 @@
       hero_lead:
         "Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream & record 470+ curated Internet radio stations — complete with a lock-free 10-band EQ, ReplayGain, speed control, synced .lrc lyrics, Windows System Tray, 10 languages, and Suno/Udio AI prompt & C2PA inspection.",
       cta_download: "Download NanoAmp",
+      cta_webplayer: "▶ Try Web Player",
       cta_github: "View on GitHub",
       cta_build: "Build from Source",
       shot_nano: "NanoAmp Metal",
@@ -301,6 +303,7 @@
       nav_ai: "AI & C2PA",
       nav_shortcuts: "Scorciatoie",
       nav_download: "Download",
+      nav_webplayer: "▶ Web Player",
       badge_mono: "Mono-EXE Singolo (~6,4 MB)",
       badge_deps: "Zero Dipendenze Esterne",
       badge_cpu: "Nessuna GPU Dedicata",
@@ -309,6 +312,7 @@
       hero_lead:
         "Copia un solo eseguibile leggerissimo ovunque e ascolta la tua libreria MP3/FLAC/WAV oppure ascolta e registra 470+ radio streaming — con EQ a 10 bande, ReplayGain, velocità, testi sincronizzati .lrc, System Tray Windows, 10 lingue e ispettore prompt AI & C2PA.",
       cta_download: "Scarica NanoAmp",
+      cta_webplayer: "▶ Prova nel Browser",
       cta_github: "Apri su GitHub",
       cta_build: "Compila da Sorgente",
       shot_nano: "NanoAmp Metal",

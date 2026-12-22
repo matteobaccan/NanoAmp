@@ -22,7 +22,7 @@
 
   <link rel="icon" type="image/png" href="assets/icon-64.png" />
   <link rel="shortcut icon" href="assets/nanoamp.ico" />
-  <link rel="stylesheet" href="styles.css?v=2" />
+  <link rel="stylesheet" href="styles.css?v=3" />
 </head>
 <body>
   <!-- Sticky Winamp Hardware Header -->
@@ -40,6 +40,7 @@
         <a href="#ai" data-i18n="nav_ai">AI &amp; C2PA</a>
         <a href="#shortcuts" data-i18n="nav_shortcuts">Shortcuts</a>
         <a href="#download" data-i18n="nav_download">Download</a>
+        <a href="player.html" data-i18n="nav_webplayer">▶ Web Player</a>
       </nav>
 
       <div class="topbar-controls">
@@ -99,10 +100,12 @@
                 <a class="btn btn-primary" id="download-btn" href="https://github.com/matteobaccan/NanoAmp/releases" target="_blank" rel="noopener noreferrer">
                   <span data-i18n="cta_download">Download NanoAmp</span>
                 </a>
-                <a class="btn btn-secondary" href="https://github.com/matteobaccan/NanoAmp" target="_blank" rel="noopener noreferrer">
+                <a class="btn btn-secondary" href="player.html">
+                  <span data-i18n="cta_webplayer">▶ Try Web Player</span>
+                </a>
+                <a class="btn btn-ghost" href="https://github.com/matteobaccan/NanoAmp" target="_blank" rel="noopener noreferrer">
                   <span data-i18n="cta_github">View on GitHub</span> ↗
                 </a>
-                <a class="btn btn-ghost" href="#download" data-i18n="cta_build">Build from Source</a>
               </div>
 
               <!-- Interactive Live LCD Visualizer Demo -->
@@ -522,6 +525,6 @@ cargo build --release</pre>
     <img id="lightbox-img" src="" alt="NanoAmp enlarged screenshot" />
   </div>
 
-  <script src="script.js?v=4"></script>
+  <script src="script.js?v=5"></script>
 </body>
 </html>
