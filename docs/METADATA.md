@@ -58,3 +58,12 @@ If a downloader saves metadata next to `<song>.mp3`, NanoAmp automatically check
 5. `<song>.txt`
 
 For JSON sidecars, NanoAmp recursively reads fields such as `prompt`, `gpt_description_prompt`, `tags`, `style`, `negative_tags`, `major_model_version`, `model_name`, `created_at`, `id`, and `lyrics` (including nested `metadata` objects). Tracks with detected sidecar files are marked with a `[DOC]` badge in the playlist.
+
+### 6. Synchronized Karaoke Lyrics (`.lrc` / `SYLT`), LRCLIB & Inline Tag Editing (`Alt+3`)
+- **`.lrc` & ID3v2 `SYLT`**: NanoAmp automatically parses sidecar `<song>.lrc` files (supporting `[mm:ss.xx]`, `[mm:ss.xxx]`, multi-timestamp chorus lines, and `[offset:±ms]`) as well as embedded ID3v2 `SYLT` frames, highlighting the active line in real time with click-to-seek.
+- **Online Lyrics via LRCLIB (`lrclib.net`, Zero API Key)**:
+  - For **local files** without synced lyrics, click **`FETCH LYRICS`** in the `LYRICS` tab to fetch synced or plain lyrics from LRCLIB (immediately enabling live karaoke) and click **`SAVE .LRC`** to write `<song>.lrc` permanently next to the audio file.
+  - For **live Internet radio**, open **`LYRICS`** or **`HISTORY`** in the Live Radio Card to view auto-updating lyrics for the track currently on air or any recently played song.
+- **ReplayGain**: Parses `REPLAYGAIN_TRACK_GAIN` (with `REPLAYGAIN_ALBUM_GAIN` fallback) from ID3v2 `TXXX`, Vorbis comments, and MP4 freeform atoms to normalize loudness cleanly when `RG` is enabled.
+- **Inline Tag Editor (`Alt+3`)**: Edit `Title`, `Artist`, `Album`, `Genre`, `Year`, and `Comment` directly in the `TAGS & C2PA` tab via `lofty` (automatically releasing and re-opening the file handle on Windows when editing the currently playing track).
+- **Live Radio `● REC` Tagging & `APIC` Cover Embedding**: Recorded MP3s automatically receive ID3v2 tags (`Title`, `Artist`, `Album`, `Genre`, `Year`, `Comment`) plus embedded `APIC` (`CoverFront`) artwork fetched from iTunes/Deezer when `ART` is enabled.

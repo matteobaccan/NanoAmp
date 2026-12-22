@@ -340,6 +340,7 @@ pub struct Strings {
     pub radio_sub_removed: &'static str,
     pub dock_top_tip: &'static str,
     pub dock_bottom_tip: &'static str,
+    pub hotkeys_toggle_tip: &'static str,
 }
 
 pub fn strings(lang: Language) -> &'static Strings {
@@ -531,6 +532,7 @@ static EN: Strings = Strings {
     radio_sub_removed: "Removed playlist subscription",
     dock_top_tip: "Dock Windowshade to top edge of screen",
     dock_bottom_tip: "Dock Windowshade above taskbar (bottom edge)",
+    hotkeys_toggle_tip: "Global Media Keys & Hotkeys (Media keys + Ctrl+Alt+Space/Left/Right/Down)",
 };
 
 static IT: Strings = Strings {
@@ -707,6 +709,7 @@ static IT: Strings = Strings {
     radio_sub_removed: "Sottoscrizione playlist rimossa",
     dock_top_tip: "Ancora la mini-barra al bordo superiore",
     dock_bottom_tip: "Ancora la mini-barra sopra la barra applicazioni",
+    hotkeys_toggle_tip: "Tasti multimediali globali (Media + Ctrl+Alt+Spazio/Sinistra/Destra/Giù)",
 };
 
 static ES: Strings = Strings {
@@ -883,6 +886,7 @@ static ES: Strings = Strings {
     radio_sub_removed: "Suscripción de lista eliminada",
     dock_top_tip: "Anclar barra al borde superior",
     dock_bottom_tip: "Anclar barra sobre la barra de tareas",
+    hotkeys_toggle_tip: "Teclas multimedia globales (Media + Ctrl+Alt+Espacio/Izq/Der/Abajo)",
 };
 
 static FR: Strings = Strings {
@@ -1059,6 +1063,7 @@ static FR: Strings = Strings {
     radio_sub_removed: "Abonnement à la playlist supprimé",
     dock_top_tip: "Ancrer la mini-barre en haut de l'écran",
     dock_bottom_tip: "Ancrer la mini-barre au-dessus de la barre des tâches",
+    hotkeys_toggle_tip: "Touches multimédia globales (Média + Ctrl+Alt+Espace/Gauche/Droite/Bas)",
 };
 
 static DE: Strings = Strings {
@@ -1235,6 +1240,7 @@ static DE: Strings = Strings {
     radio_sub_removed: "Playlist-Abo entfernt",
     dock_top_tip: "Mini-Leiste am oberen Bildschirmrand andocken",
     dock_bottom_tip: "Mini-Leiste über der Taskleiste andocken",
+    hotkeys_toggle_tip: "Globale Medientasten (Medien + Strg+Alt+Leertaste/Links/Rechts/Runter)",
 };
 
 static PT: Strings = Strings {
@@ -1411,6 +1417,7 @@ static PT: Strings = Strings {
     radio_sub_removed: "Assinatura de playlist removida",
     dock_top_tip: "Fixar mini-barra no topo da tela",
     dock_bottom_tip: "Fixar mini-barra acima da barra de tarefas",
+    hotkeys_toggle_tip: "Teclas multimídia globais (Mídia + Ctrl+Alt+Espaço/Esq/Dir/Baixo)",
 };
 
 static NL: Strings = Strings {
@@ -1587,6 +1594,7 @@ static NL: Strings = Strings {
     radio_sub_removed: "Afspeellijst-abonnement verwijderd",
     dock_top_tip: "Mini-balk vastzetten aan bovenrand",
     dock_bottom_tip: "Mini-balk vastzetten boven taakbalk",
+    hotkeys_toggle_tip: "Globale mediatoetsen (Media + Ctrl+Alt+Spatie/Links/Rechts/Omlaag)",
 };
 
 static PL: Strings = Strings {
@@ -1763,6 +1771,7 @@ static PL: Strings = Strings {
     radio_sub_removed: "Usunięto subskrypcję playlisty",
     dock_top_tip: "Przypnij mini-pasek u góry ekranu",
     dock_bottom_tip: "Przypnij mini-pasek nad paskiem zadań",
+    hotkeys_toggle_tip: "Globalne klawisze multimedialne (Media + Ctrl+Alt+Spacja/Lewo/Prawo/Dół)",
 };
 
 static TR: Strings = Strings {
@@ -1939,6 +1948,7 @@ static TR: Strings = Strings {
     radio_sub_removed: "Çalma listesi aboneliği kaldırıldı",
     dock_top_tip: "Mini çubuğu ekranın üstüne sabitle",
     dock_bottom_tip: "Mini çubuğu görev çubuğunun üstüne sabitle",
+    hotkeys_toggle_tip: "Genel Medya Tuşları (Medya + Ctrl+Alt+Boşluk/Sol/Sağ/Aşağı)",
 };
 
 static RU: Strings = Strings {
@@ -2115,6 +2125,7 @@ static RU: Strings = Strings {
     radio_sub_removed: "Подписка на плейлист удалена",
     dock_top_tip: "Прикрепить мини-панель к верхнему краю",
     dock_bottom_tip: "Прикрепить мини-панель над панелью задач",
+    hotkeys_toggle_tip: "Глобальные медиа-клавиши (Медиа + Ctrl+Alt+Пробел/Влево/Вправо/Вниз)",
 };
 
 #[cfg(test)]

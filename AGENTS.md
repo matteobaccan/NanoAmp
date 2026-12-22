@@ -52,8 +52,9 @@ This document captures the architecture, design constraints, coding conventions,
 │   ├── radio.rs                  # CC0 radio directory, GitHub sync, decoupled LiveRadioFeed, lossless ±20s Auto-Split REC & ID3v2 tagger
 │   ├── dsp.rs                    # Lock-free atomic DSP bridge (EQ, ReplayGain, Speed), 10-band RBJ biquad EQ, tanh limiter, 1024-pt FFT
 │   ├── audio.rs                  # Isolated background audio worker thread, soft fade, speed resampler, device switch & disconnect watchdog
+│   ├── os_keys.rs                # Native Win32 Global Hotkeys & Media Keys (RegisterHotKey on hidden HWND_MESSAGE)
 │   ├── tray.rs                   # Native Win32 System Tray (Shell_NotifyIconW), localized context menu & red REC LED icon badge
-│   ├── win_drag.rs               # Multi-monitor mixed-DPI physical-pixel borderless window dragger (Win32)
+│   ├── win_drag.rs               # Multi-monitor mixed-DPI physical-pixel borderless dragger + magnetic edge snap & dock (Win32)
 │   └── ui/
 │       ├── theme.rs              # Theme palettes (NanoAmp hardware chrome & NanoAmp Classic) + 0%–100% opacity
 │       └── mod.rs                # Borderless Winamp UI: Deck, LCD, EQ, AI/Radio Inspector, Playlist, Radio, Windowshade
@@ -157,7 +158,7 @@ cargo build --release
 ### Roadmap & Multi-PC / Multi-Account Handoff
 - **Single source of truth for all planned & post-`v0.2.0` features**: read **`docs/ROADMAP.md`** before starting any new milestone. It contains complete technical specs, shortcut collision guardrails, binary size budgets, and a handoff checklist for Phases 0–4:
   - **Phase 0 + Phase 1 + Phase 2.2 (shipped in `v0.2.0`)**: Lossless Radio `● REC` (bidirectional `±20 s` `SPLIT: AUTO`, per-station `+Ns`, `SingleFile` rotation, ID3v2 tagging, decoupled `LiveRadioFeed`), `SEL` multi-selection loop, Winamp `Q` queue, advanced playlist `MISC` ops, custom EQ presets, `Alt+3` tag editor, Sleep Timer, Resume on startup, A-B loop, Soft Fade + ReplayGain + Speed (`0.5x–2.0x`), `.lrc`/`SYLT` synced lyrics, Win32 System Tray with red `REC` LED badge, instant shutdown (`6.44 MB` Windows release binary, 25/25 unit tests).
-  - **Phase 2.1 (next in `v0.3.0`)**: Global Hotkeys / Media Keys (Win32 native `RegisterHotKey`, zero external DLLs).
+  - **Phase 2.1 + Radio Pro (shipped in `v0.3.0`)**: Native Win32 Global Hotkeys & Media Keys (`src/os_keys.rs`), RadioBrowser 50k+ Online Search (`HQ`/`FLAC`), Live Cover Art + `APIC` embedding in `● REC`, Radio Recently Played History + LRCLIB Lyrics (`SAVE .LRC`), Auto-Reconnect + Ogg-FLAC chained metadata + Icecast/AzuraCast fallback + HTTP/HTTPS Proxy, Magnetic Screen-Edge Snap + Windowshade Dock + Subscribable `.m3u` lists, and static NanoAmp Web Player (`site/player.html`) — 32/32 offline unit tests, zero new dependencies.
   - **Phase 3**: Dual-deck Crossfade, Expanded Visualizer + Analog Stereo VU Meter, Media Library & Play History.
   - **Phase 4**: Classic Winamp `.wsz` Skin Loader and Retro Tracker formats (`.mod`/`.xm`/`.s3m`/`.it`).
 - Release workflow (`release.yml`) targets 6 platforms (Windows x64/arm64 `.zip`, Linux x64/arm64 `.tar.gz`, macOS arm64/x64 `.tar.gz`).

@@ -2,6 +2,31 @@
 
 All notable changes to **NanoAmp** will be documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Added
+- **Global Media Keys & Hotkeys (`src/os_keys.rs` — Phase 2.1, Zero Dependencies)**:
+  - Native Win32 `RegisterHotKey` integration on a dedicated hidden message-only window (`HWND_MESSAGE`) supporting hardware media keys (`Play/Pause`, `Next`, `Previous`, `Stop`) plus global combos (`Ctrl+Alt+Space`, `Ctrl+Alt+Right`, `Ctrl+Alt+Left`, `Ctrl+Alt+Down`) even when NanoAmp is unfocused or minimized to the System Tray.
+  - Titlebar **`K`** LED toggle pill (`global_hotkeys_enabled`, persisted in `config.json`) with clean synchronous `UnregisterHotKey` teardown on exit.
+- **Live Radio Cover Art & Automatic `APIC` Embedding (`src/radio.rs`, `src/ui/mod.rs`)**:
+  - Zero-API-key async artwork lookup (**iTunes Search API 600×600 → Deezer Public API → RadioBrowser station favicon**) with a 64-entry RAM cache and JPEG/PNG header validation.
+  - Displays live cover art in both the Main Deck `78×78` LCD box (with `LIVE` badge) and the Live Radio Card (`72×72`), controlled by the **`ART`** toggle pill (`radio_fetch_artwork`).
+  - Automatically embeds fetched cover art as ID3v2 **`APIC` (`CoverFront`)** inside MP3 tracks recorded via `● REC` (using cached bytes synchronously on shutdown so instant exit remains < 10 ms).
+- **Radio Recently Played History & Online LRCLIB Lyrics (`src/radio.rs`, `src/ui/mod.rs`)**:
+  - Session **Recently Played** history (`HISTORY (N)`) in the Live Radio Card tracking the last 30 played tracks with timestamps, click-to-copy title, and instant `LYR` lookup.
+  - Zero-API-key **LRCLIB** (`lrclib.net`) lyrics integration for both live radio streams (auto-updating on song change) and local audio files (**`FETCH LYRICS`** activates synced karaoke immediately + **`SAVE .LRC`** writes `<song>.lrc` next to the audio file).
+- **Stream Resilience, `Ogg-FLAC` Chained Metadata, Non-ICY Fallbacks & HTTP/HTTPS Proxy**:
+  - Transparent **Auto-Reconnect** with exponential backoff (`1s → 2s → 4s → 6s → 8s → 10s`) inside `LiveRadioFeed`, preserving playback and active `● REC` recordings across transient drops.
+  - **Chained `Ogg-FLAC` / `Ogg-Vorbis` live metadata**: reads new Vorbis Comments (`ARTIST`/`TITLE`) and re-initializes the Symphonia decoder on `ResetRequired` transitions.
+  - Lightweight **Icecast `status-json.xsl` & AzuraCast `/api/nowplaying`** fallback polling for streams without inline ICY tags.
+  - Persistent **HTTP/HTTPS Proxy** configuration (`PROXY` bar in `RAD` panel) with **proxy-or-fail** enforcement (disables raw TCP SHOUTcast v1 fallback when a proxy is active).
+- **Magnetic Screen-Edge Snap, Windowshade Dock & Subscribable `.m3u` Radio Lists**:
+  - `14 px` taskbar-aware magnetic edge snapping across multi-monitor setups (`src/win_drag.rs`, hold `Shift` to bypass) plus 1-click **`↑` / `↓`** top/bottom dock buttons in Windowshade (`Ctrl+W`).
+  - Remote `.m3u`/`.m3u8`/`.pls` playlists imported via `+ URL` are automatically subscribed (`radio_subscriptions`) and refreshed on `↻ SYNC`, with removable chips inside the `+ URL` bar.
+- **NanoAmp Web Player (`site/player.html`)**:
+  - Zero-dependency static HTML5 + Web Audio API browser edition deployed on GitHub Pages featuring a real 10-band biquad EQ, 20-band FFT spectrum/oscilloscope, local drag-and-drop audio playback, and Curated + RadioBrowser HTTPS streaming with automatic CORS fallback.
+- Full **10-language localization** across all new UI controls and tooltips (`EN, IT, ES, FR, DE, PT, NL, PL, TR, RU`) and **32 offline unit tests**.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

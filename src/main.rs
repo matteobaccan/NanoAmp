@@ -10,6 +10,7 @@ mod config;
 mod dsp;
 mod i18n;
 mod metadata;
+mod os_keys;
 mod radio;
 mod tray;
 mod ui;

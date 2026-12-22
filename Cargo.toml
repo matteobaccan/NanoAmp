@@ -1,6 +1,6 @@
 [package]
 name = "nanoamp"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.100.1"
 description = "Lightweight cross-platform Winamp-style audio & Internet radio player in Rust with AI prompt (Suno/Udio), C2PA provenance, 10-band EQ, 10-language UI, and ID3 tag inspector"

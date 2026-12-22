@@ -10,7 +10,7 @@ This document is the **single source of truth** for implemented features (post-`
 |---|---|---|---|
 | **Phase 0** | Radio `● REC` (`AUTO ±20s` split / `+Ns` / rotation / ID3v2 / decoupled `LiveRadioFeed`), `Ctrl+Click`/`Shift+Click` selection loop, Winamp `Q` queue, instant close | **Shipped (`v0.2.0`)** | `6.44 MB` (combined with Phase 1 + 2.2) |
 | **Phase 1** | Advanced playlist ops, custom EQ presets, `Alt+3` tag editor, Sleep Timer, Resume on startup, A-B loop, Soft Fade + ReplayGain + Speed, `.lrc`/`SYLT` synced lyrics | **Shipped (`v0.2.0`)** | Included in `6.44 MB` (0 new crates) |
-| **Phase 2** | **2.1** Global Hotkeys / Media Keys (Planned for `v0.3.0`) • **2.2** Minimize to System Tray + red REC LED badge (Win32 native — **Shipped `v0.2.0`**) | **2.2 Shipped (`v0.2.0`), 2.1 Planned** | `+40–70 KB` (0 new crates) |
+| **Phase 2** | **2.1** Global Hotkeys / Media Keys (Win32 native — **Shipped `v0.3.0`**) • **2.2** Minimize to System Tray + red REC LED badge (Win32 native — **Shipped `v0.2.0`**) | **Shipped (`v0.3.0`)** | `6.57 MB` (with Radio Pro + Web Player, 0 new crates) |
 | **Phase 3** | Dual-deck Crossfade, Expanded Visualizer + Stereo VU Meter, Media Library & Play History | **Planned** | `+120–200 KB` (0 new crates) |
 | **Phase 4** | Classic Winamp `.wsz` Skin Loader, Retro Tracker formats (`.mod`/`.xm`/`.s3m`/`.it`) | **Planned** | `+200–400 KB` |
 

@@ -206,13 +206,13 @@
       nav_shortcuts: "Shortcuts",
       nav_download: "Download",
       nav_webplayer: "▶ Web Player",
-      badge_mono: "Single Mono-EXE (~6.4 MB)",
+      badge_mono: "Single Mono-EXE (~6.6 MB)",
       badge_deps: "Zero External Dependencies",
       badge_cpu: "No Dedicated GPU Needed",
       hero_title:
-        'Classic Winamp Spirit.<br /><span class="accent-green">Pure Rust Speed.</span><br /><span class="accent-amber">Live Radio, REC &amp; AI Tags Built In.</span>',
+        'Classic Winamp Spirit.<br /><span class="accent-green">Pure Rust Speed.</span><br /><span class="accent-amber">50,000+ Radio, REC &amp; AI Tags Built In.</span>',
       hero_lead:
-        "Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream & record 470+ curated Internet radio stations — complete with a lock-free 10-band EQ, ReplayGain, speed control, synced .lrc lyrics, Windows System Tray, 10 languages, and Suno/Udio AI prompt & C2PA inspection.",
+        "Drop one tiny standalone binary anywhere and play your MP3/FLAC/WAV library or stream & record 470+ curated & 50,000+ RadioBrowser Internet radio stations — complete with live cover art + APIC REC tagging, LRCLIB lyrics, Global Media Keys, 10-band EQ, ReplayGain, speed control, System Tray, 10 languages, and Suno/Udio AI prompt & C2PA inspection.",
       cta_download: "Download NanoAmp",
       cta_webplayer: "▶ Try Web Player",
       cta_github: "View on GitHub",
@@ -231,18 +231,18 @@
       f1_title: "Zero Dependencies & Portable",
       f1_desc:
         "Statically linked native binary — no FFmpeg, no VLC, no Electron, no WebView2, no VC++ runtime DLLs. Drop an empty <code>.portable</code> file next to <code>nanoamp.exe</code> to run 100% from a USB stick.",
-      f2_title: "Live Radio & Lossless Recorder",
+      f2_title: "Radio Pro, Cover Art & Lossless ● REC",
       f2_desc:
-        "HTTP/HTTPS streaming for Icecast, SHOUTcast (<code>ICY 200 OK</code>), MP3, AAC, OGG, FLAC, <code>.pls</code>, and HLS plus lossless <code>● REC</code> with <strong>±20s Auto-Split</strong>, automatic ID3v2 tags, and decoupled output switching.",
-      f3_title: "AI Inspector, Synced Lyrics & Tag Editor",
+        "470+ curated CC0 stations + <strong>50,000+ RadioBrowser Online search (HQ/FLAC)</strong>, Auto-Reconnect, chained <code>Ogg-FLAC</code>, HTTP/S Proxy, live Cover Art + <strong>APIC &amp; ID3v2</strong> embedding in lossless <code>● REC</code> (<strong>±20s Auto-Split</strong>).",
+      f3_title: "AI Inspector, LRCLIB Lyrics & Tag Editor",
       f3_desc:
-        "Extracts Suno/Udio prompts, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA provenance, <strong>.lrc / SYLT synced karaoke lyrics</strong> (click-to-seek), and an inline <code>Alt+3</code> metadata tag editor.",
+        "Extracts Suno/Udio prompts, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA provenance, <strong>.lrc / SYLT synced karaoke lyrics</strong> + <strong>LRCLIB online fetch (SAVE .LRC)</strong>, Radio History, and inline <code>Alt+3</code> tag editing.",
       f4_title: "10-Band EQ, ReplayGain & Speed",
       f4_desc:
         "Lock-free 10-band RBJ EQ + custom presets (<code>SAVE/DEL</code>), soft 25ms fade, <strong>ReplayGain</strong>, <code>0.5x–2.0x</code> playback speed, <strong>A-B Loop</strong>, and <strong>Sleep Timer (ZZZ)</strong> with 10s fade-out.",
-      f5_title: "System Tray, Multi-Select & Queue",
+      f5_title: "Global Media Keys, Tray & Magnetic Snap",
       f5_desc:
-        "Borderless multi-monitor chrome, <code>0%–100%</code> opacity, native Windows <strong>System Tray</strong> with red <code>REC</code> LED, <code>SEL</code> multi-select loop, Winamp <code>Q</code> queue, <code>MISC</code> playlist ops, and startup resume.",
+        "Borderless multi-monitor chrome with <strong>14px Magnetic Edge Snap</strong> &amp; Windowshade Dock (<code>↑/↓</code>), <code>0%–100%</code> opacity, native Windows <strong>System Tray</strong> (red <code>REC</code> LED), <strong>Global Media Keys (K)</strong>, <code>SEL</code> loop &amp; <code>Q</code> queue.",
       f6_title: "Decoupled Output & Watchdog",
       f6_desc:
         "Switch <code>OUT:</code> audio devices live without dropping radio streams or splitting active recordings. Isolated audio worker with heartbeat watchdog recovers automatically if Bluetooth/USB disconnects.",
@@ -304,13 +304,13 @@
       nav_shortcuts: "Scorciatoie",
       nav_download: "Download",
       nav_webplayer: "▶ Web Player",
-      badge_mono: "Mono-EXE Singolo (~6,4 MB)",
+      badge_mono: "Mono-EXE Singolo (~6,6 MB)",
       badge_deps: "Zero Dipendenze Esterne",
       badge_cpu: "Nessuna GPU Dedicata",
       hero_title:
-        'Spirito Winamp Classico.<br /><span class="accent-green">Velocità Pure Rust.</span><br /><span class="accent-amber">Radio Live, REC &amp; Tag AI Integrati.</span>',
+        'Spirito Winamp Classico.<br /><span class="accent-green">Velocità Pure Rust.</span><br /><span class="accent-amber">50.000+ Radio, REC &amp; Tag AI Integrati.</span>',
       hero_lead:
-        "Copia un solo eseguibile leggerissimo ovunque e ascolta la tua libreria MP3/FLAC/WAV oppure ascolta e registra 470+ radio streaming — con EQ a 10 bande, ReplayGain, velocità, testi sincronizzati .lrc, System Tray Windows, 10 lingue e ispettore prompt AI & C2PA.",
+        "Copia un solo eseguibile leggerissimo ovunque e ascolta la tua libreria MP3/FLAC/WAV oppure 470+ radio curate e 50.000+ stazioni RadioBrowser — con copertine live + APIC nei file ● REC, testi LRCLIB, tasti multimediali globali, EQ 10 bande, ReplayGain, System Tray, 10 lingue e ispettore AI & C2PA.",
       cta_download: "Scarica NanoAmp",
       cta_webplayer: "▶ Prova nel Browser",
       cta_github: "Apri su GitHub",
@@ -329,12 +329,12 @@
       f1_title: "Zero Dipendenze e Portabile",
       f1_desc:
         "Binario nativo linkato staticamente — niente FFmpeg, VLC, Electron, WebView2 o DLL runtime. Crea un file vuoto <code>.portable</code> accanto a <code>nanoamp.exe</code> per usarlo al 100% da chiavetta USB.",
-      f2_title: "Radio Live & Registratore Lossless",
+      f2_title: "Radio Pro, Cover Art & ● REC Lossless",
       f2_desc:
-        "Streaming HTTP/HTTPS per Icecast, SHOUTcast (<code>ICY 200 OK</code>), MP3, AAC, OGG, FLAC, <code>.pls</code> e HLS più <code>● REC</code> lossless con <strong>Auto-Split ±20s</strong>, tag ID3v2 automatici e cambio uscita disaccoppiato.",
-      f3_title: "Ispettore AI, Testi .LRC & Editor Tag",
+        "470+ radio curate CC0 + <strong>ricerca online RadioBrowser 50.000+ (HQ/FLAC)</strong>, Auto-Reconnect, <code>Ogg-FLAC</code> chained, Proxy HTTP/S, Cover Art live + embed <strong>APIC &amp; ID3v2</strong> in <code>● REC</code> (<strong>Auto-Split ±20s</strong>).",
+      f3_title: "Ispettore AI, Testi LRCLIB & Editor Tag",
       f3_desc:
-        "Estrae prompt Suno/Udio, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA, <strong>testi karaoke sincronizzati .lrc / SYLT</strong> (click per seek) ed editor metadati inline <code>Alt+3</code>.",
+        "Estrae prompt Suno/Udio, <code>[Style]</code>, <code>[Negative tags]</code>, C2PA, <strong>testi karaoke .lrc / SYLT</strong> + <strong>ricerca online LRCLIB (SALVA .LRC)</strong>, cronologia radio ed editor tag <code>Alt+3</code>.",
       f4_title: "EQ 10 Bande, ReplayGain & Velocità",
       f4_desc:
         "EQ RBJ 10 bande lock-free + preset personalizzati (<code>SAVE/DEL</code>), soft fade 25ms, <strong>ReplayGain</strong>, velocità <code>0.5x–2.0x</code>, <strong>Loop A-B</strong> e <strong>Sleep Timer (ZZZ)</strong> con fade-out 10s.",

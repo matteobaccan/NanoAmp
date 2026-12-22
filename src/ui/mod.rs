@@ -18,6 +18,7 @@ use crate::metadata::{
     format_duration, is_supported_audio_file, parse_lrc_text, read_track_details,
     read_track_summary, write_track_tags, EditableTags, TrackDetails, TrackSummary,
 };
+use crate::os_keys::{GlobalHotkeys, GlobalKeyEvent};
 use crate::radio::{
     fetch_artwork_url, fetch_directory_with_subscriptions, fetch_live_track_artwork,
     fetch_lrclib_lyrics, format_local_timestamp, import_stations_from_url, is_playlist_list_url,
@@ -248,7 +249,8 @@ pub struct NanoAmpApp {
     ab_loop_b: Option<f32>,
     last_synced_lyric_idx: Option<usize>,
 
-    // Phase 2.2: Native Win32 System Tray
+    // Phase 2: Native Win32 Global Hotkeys & System Tray
+    hotkeys: GlobalHotkeys,
     tray: SystemTray,
     hidden_to_tray: bool,
 }
@@ -312,6 +314,7 @@ impl NanoAmpApp {
         set_radio_proxy(config.radio_proxy_url.clone());
         let proxy_input = config.radio_proxy_url.clone().unwrap_or_default();
         let radio_directory = load_cached_directory();
+        let hotkeys = GlobalHotkeys::new(cc.egui_ctx.clone(), config.global_hotkeys_enabled);
         let tray = SystemTray::new(cc.egui_ctx.clone(), tray_labels_for(strings(config.language)));
 
         let mut app = Self {
@@ -411,6 +414,7 @@ impl NanoAmpApp {
             ab_loop_a: None,
             ab_loop_b: None,
             last_synced_lyric_idx: None,
+            hotkeys,
             tray,
             hidden_to_tray: false,
         };
@@ -2697,6 +2701,7 @@ impl NanoAmpApp {
     /// Classic Winamp Windowshade single-row compact bar (draggable borderless)!
     fn request_instant_close(&mut self, ctx: &egui::Context) {
         self.save_resume_state();
+        self.hotkeys.shutdown();
         self.tray.shutdown();
         self.audio.stop();
         self.config.save();
@@ -2910,6 +2915,21 @@ impl NanoAmpApp {
                         .clicked()
                 {
                     self.config.minimize_to_tray = !self.config.minimize_to_tray;
+                    self.mark_config_dirty();
+                }
+                if cfg!(target_os = "windows")
+                    && led_toggle_pill(
+                        ui,
+                        "K",
+                        self.config.global_hotkeys_enabled,
+                        pal.lcd_cyan,
+                        pal,
+                    )
+                    .on_hover_text(s.hotkeys_toggle_tip)
+                    .clicked()
+                {
+                    self.config.global_hotkeys_enabled = !self.config.global_hotkeys_enabled;
+                    self.hotkeys.set_enabled(self.config.global_hotkeys_enabled);
                     self.mark_config_dirty();
                 }
 
@@ -6654,12 +6674,35 @@ impl eframe::App for NanoAmpApp {
         let ctx = &ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_resume_state();
+            self.hotkeys.shutdown();
             self.tray.shutdown();
             self.audio.stop();
             self.config.save();
             self.config_dirty = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             return;
+        }
+
+        // Phase 2.1: Poll native Win32 Global Media Keys & Hotkeys
+        for ev in self.hotkeys.poll() {
+            match ev {
+                GlobalKeyEvent::PlayPause => self.toggle_play_pause(ctx),
+                GlobalKeyEvent::Next => {
+                    if self.is_radio_active() {
+                        self.next_radio_station();
+                    } else {
+                        self.next_track(ctx, false);
+                    }
+                }
+                GlobalKeyEvent::Prev => {
+                    if self.is_radio_active() {
+                        self.prev_radio_station();
+                    } else {
+                        self.prev_track(ctx);
+                    }
+                }
+                GlobalKeyEvent::Stop => self.audio.stop(),
+            }
         }
 
         // Phase 2.2: Poll native Windows System Tray icon & context menu events
@@ -6905,6 +6948,7 @@ impl eframe::App for NanoAmpApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_resume_state();
+        self.hotkeys.shutdown();
         self.tray.shutdown();
         self.audio.stop();
         self.config.save();
