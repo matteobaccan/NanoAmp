@@ -15,12 +15,15 @@ use crate::dsp::{
 };
 use crate::i18n::{strings, Language, Strings};
 use crate::metadata::{
-    format_duration, is_supported_audio_file, read_track_details, read_track_summary,
-    write_track_tags, EditableTags, TrackDetails, TrackSummary,
+    format_duration, is_supported_audio_file, parse_lrc_text, read_track_details,
+    read_track_summary, write_track_tags, EditableTags, TrackDetails, TrackSummary,
 };
 use crate::radio::{
-    fetch_recommended_directory, import_stations_from_url, load_cached_directory,
-    notify_radio_browser_click, search_radio_browser, LiveStreamInfo, RadioBrowserOrder,
+    fetch_artwork_url, fetch_directory_with_subscriptions, fetch_live_track_artwork,
+    fetch_lrclib_lyrics, format_local_timestamp, import_stations_from_url, is_playlist_list_url,
+    load_cached_directory, normalize_artwork_track_key, notify_radio_browser_click,
+    save_cached_directory, search_radio_browser, set_radio_proxy, split_artist_title,
+    validate_proxy_url, FetchedLyrics, LiveStreamInfo, RadioArtwork, RadioBrowserOrder,
     RadioBrowserQuality, RadioBrowserQuery, RadioBrowserStation, RadioRecordSettings,
     RadioStation, RADIO_BROWSER_COUNTRIES, RADIO_BROWSER_HOME_URL, RECOMMENDED_REPO_URL,
 };
@@ -58,6 +61,20 @@ enum PlaylistViewMode {
 enum RadioSourceTab {
     Curated,
     Online,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadioInfoSubTab {
+    None,
+    History,
+    Lyrics,
+}
+
+#[derive(Debug, Clone)]
+struct RadioHistoryEntry {
+    time_hm: String,
+    station_name: String,
+    raw_title: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,11 +178,13 @@ pub struct NanoAmpApp {
     scroll_to_playing_radio: bool,
     radio_sync_rx: Option<Receiver<Result<Vec<RadioStation>, String>>>,
     radio_syncing: bool,
-    radio_import_rx: Option<Receiver<Result<Vec<RadioStation>, String>>>,
+    radio_import_rx: Option<Receiver<(String, bool, Result<Vec<RadioStation>, String>)>>,
     radio_importing: bool,
     show_add_radio_bar: bool,
     add_radio_url: String,
     add_radio_name: String,
+    show_proxy_bar: bool,
+    proxy_input: String,
     // RadioBrowser Online search state
     radio_online_query: String,
     radio_online_country: Option<String>,
@@ -178,6 +197,22 @@ pub struct NanoAmpApp {
     radio_online_loaded_once: bool,
     radio_online_error: Option<String>,
     active_online_radio: Option<RadioStation>,
+    // Live radio cover art (iTunes/Deezer + station favicon)
+    radio_cover_key: Option<String>,
+    radio_cover_texture: Option<TextureHandle>,
+    radio_cover_rx: Option<Receiver<(String, Option<RadioArtwork>)>>,
+    radio_cover_fetching: bool,
+    // Radio Recently Played history & online LRCLIB lyrics
+    radio_info_sub_tab: RadioInfoSubTab,
+    radio_history: VecDeque<RadioHistoryEntry>,
+    radio_history_last_key: Option<(String, String)>,
+    radio_lyrics_query: Option<String>,
+    radio_lyrics_result: Option<Result<Option<FetchedLyrics>, String>>,
+    radio_lyrics_rx: Option<Receiver<(String, Result<Option<FetchedLyrics>, String>)>>,
+    radio_lyrics_fetching: bool,
+    local_lyrics_rx: Option<Receiver<(PathBuf, Result<Option<FetchedLyrics>, String>)>>,
+    local_lyrics_fetching: bool,
+    local_fetched_lrc: Option<(PathBuf, String)>,
 
     // UI transient state
     prompt_tab: PromptTab,
@@ -274,6 +309,8 @@ impl NanoAmpApp {
         dsp.set_speed(config.playback_speed);
         let audio = AudioEngine::new(Arc::clone(&dsp), config.output_device.clone());
         let devices_rx = Some(spawn_device_list_fetch());
+        set_radio_proxy(config.radio_proxy_url.clone());
+        let proxy_input = config.radio_proxy_url.clone().unwrap_or_default();
         let radio_directory = load_cached_directory();
         let tray = SystemTray::new(cc.egui_ctx.clone(), tray_labels_for(strings(config.language)));
 
@@ -317,6 +354,8 @@ impl NanoAmpApp {
             show_add_radio_bar: false,
             add_radio_url: String::new(),
             add_radio_name: String::new(),
+            show_proxy_bar: false,
+            proxy_input,
             radio_online_query: String::new(),
             radio_online_country: None,
             radio_online_quality: RadioBrowserQuality::All,
@@ -328,6 +367,20 @@ impl NanoAmpApp {
             radio_online_loaded_once: false,
             radio_online_error: None,
             active_online_radio: None,
+            radio_cover_key: None,
+            radio_cover_texture: None,
+            radio_cover_rx: None,
+            radio_cover_fetching: false,
+            radio_info_sub_tab: RadioInfoSubTab::None,
+            radio_history: VecDeque::with_capacity(32),
+            radio_history_last_key: None,
+            radio_lyrics_query: None,
+            radio_lyrics_result: None,
+            radio_lyrics_rx: None,
+            radio_lyrics_fetching: false,
+            local_lyrics_rx: None,
+            local_lyrics_fetching: false,
+            local_fetched_lrc: None,
             prompt_tab: PromptTab::Lyrics,
             seeking_preview: None,
             marquee_offset: 0.0,
@@ -1063,6 +1116,10 @@ impl NanoAmpApp {
         self.active_online_radio = None;
         self.playing_radio_idx = Some(idx);
         self.inspected_radio_idx = Some(idx);
+        self.radio_cover_key = None;
+        self.radio_cover_texture = None;
+        self.radio_cover_rx = None;
+        self.radio_cover_fetching = false;
         self.ab_loop_a = None;
         self.ab_loop_b = None;
         self.last_synced_lyric_idx = None;
@@ -1094,6 +1151,10 @@ impl NanoAmpApp {
         self.playing_idx = None;
         self.playing_radio_idx = None;
         self.active_online_radio = Some(station.clone());
+        self.radio_cover_key = None;
+        self.radio_cover_texture = None;
+        self.radio_cover_rx = None;
+        self.radio_cover_fetching = false;
         self.ab_loop_a = None;
         self.ab_loop_b = None;
         self.last_synced_lyric_idx = None;
@@ -1345,10 +1406,11 @@ impl NanoAmpApp {
         self.radio_syncing = true;
         let msg = self.tr().radio_updating;
         self.set_toast(msg);
+        let subs = self.config.radio_subscriptions.clone();
         let (tx, rx) = mpsc::channel();
         self.radio_sync_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_recommended_directory());
+            let _ = tx.send(fetch_directory_with_subscriptions(&subs));
         });
     }
 
@@ -1360,6 +1422,7 @@ impl NanoAmpApp {
         if url.is_empty() {
             return;
         }
+        let is_list = is_playlist_list_url(&url);
         let custom_name = self.add_radio_name.trim().to_string();
         self.radio_importing = true;
         let (tx, rx) = mpsc::channel();
@@ -1370,7 +1433,8 @@ impl NanoAmpApp {
             } else {
                 Some(custom_name.as_str())
             };
-            let _ = tx.send(import_stations_from_url(&url, name_opt));
+            let res = import_stations_from_url(&url, name_opt);
+            let _ = tx.send((url, is_list, res));
         });
     }
 
@@ -1392,6 +1456,7 @@ impl NanoAmpApp {
             mode: self.config.radio_record_mode,
             max_mins: self.config.radio_record_max_mins,
             split_mode: self.config.effective_radio_split_mode(self.active_radio_url()),
+            embed_artwork: self.config.radio_fetch_artwork,
         })
     }
 
@@ -1468,16 +1533,35 @@ impl NanoAmpApp {
             }
         }
         if let Some(rx) = &self.radio_import_rx {
-            if let Ok(res) = rx.try_recv() {
+            if let Ok((src_url, is_list, res)) = rx.try_recv() {
                 self.radio_importing = false;
                 self.radio_import_rx = None;
                 match res {
                     Ok(new_stations) => {
                         let added_count = new_stations.len();
                         let first_url = new_stations.first().map(|s| s.url.clone());
-                        for st in new_stations {
-                            if !self.config.custom_radios.iter().any(|c| c.url == st.url) {
-                                self.config.custom_radios.push(st);
+                        if is_list && added_count > 1 {
+                            // Subscribe external playlist URL so `↻ SYNC` refreshes it automatically
+                            if !self
+                                .config
+                                .radio_subscriptions
+                                .iter()
+                                .any(|u| u == &src_url)
+                            {
+                                self.config.radio_subscriptions.push(src_url);
+                            }
+                            for mut st in new_stations {
+                                if !self.radio_directory.iter().any(|d| d.url == st.url) {
+                                    st.custom = false;
+                                    self.radio_directory.push(st);
+                                }
+                            }
+                            save_cached_directory(&self.radio_directory);
+                        } else {
+                            for st in new_stations {
+                                if !self.config.custom_radios.iter().any(|c| c.url == st.url) {
+                                    self.config.custom_radios.push(st);
+                                }
                             }
                         }
                         self.add_radio_url.clear();
@@ -1523,6 +1607,225 @@ impl NanoAmpApp {
                 }
             }
         }
+    }
+
+    fn start_radio_lyrics_fetch(&mut self, raw_title: &str) {
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed.to_string();
+        if self.radio_lyrics_query.as_deref() == Some(key.as_str())
+            && (self.radio_lyrics_fetching || self.radio_lyrics_result.is_some())
+        {
+            return;
+        }
+        self.radio_lyrics_query = Some(key.clone());
+        self.radio_lyrics_result = None;
+        self.radio_lyrics_fetching = true;
+        let (artist, title) = split_artist_title(trimmed);
+        let (tx, rx) = mpsc::channel();
+        self.radio_lyrics_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = fetch_lrclib_lyrics(artist.as_deref(), &title, None);
+            let _ = tx.send((key, res));
+        });
+    }
+
+    fn start_local_lyrics_fetch(&mut self, details: &TrackDetails) {
+        if self.local_lyrics_fetching {
+            return;
+        }
+        let path = details.path.clone();
+        let (artist_opt, title) = if !details.artist.trim().is_empty() {
+            (Some(details.artist.trim().to_string()), details.title.trim().to_string())
+        } else {
+            split_artist_title(&details.title)
+        };
+        if title.is_empty() {
+            return;
+        }
+        let dur_secs = details.duration.as_secs();
+        let dur_opt = if dur_secs > 0 { Some(dur_secs as u32) } else { None };
+        self.local_lyrics_fetching = true;
+        let (tx, rx) = mpsc::channel();
+        self.local_lyrics_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = fetch_lrclib_lyrics(artist_opt.as_deref(), &title, dur_opt);
+            let _ = tx.send((path, res));
+        });
+    }
+
+    fn save_fetched_lrc_for_inspected(&mut self) {
+        let Some((path, lrc_text)) = self.local_fetched_lrc.clone() else {
+            return;
+        };
+        let lrc_path = path.with_extension("lrc");
+        match std::fs::write(&lrc_path, &lrc_text) {
+            Ok(()) => {
+                let fname = lrc_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("lyrics.lrc");
+                self.set_toast(format!("{} {fname}", self.tr().lyrics_saved_lrc));
+                self.local_fetched_lrc = None;
+            }
+            Err(e) => self.set_toast(format!("LRC save error: {e}")),
+        }
+    }
+
+    fn poll_radio_artwork(&mut self, ctx: &egui::Context) {
+        // 1. Poll async LRCLIB lyrics for Radio & Local files
+        if let Some(rx) = &self.radio_lyrics_rx {
+            if let Ok((key, res)) = rx.try_recv() {
+                self.radio_lyrics_fetching = false;
+                self.radio_lyrics_rx = None;
+                if self.radio_lyrics_query.as_deref() == Some(key.as_str()) {
+                    self.radio_lyrics_result = Some(res);
+                }
+            }
+        }
+        if let Some(rx) = &self.local_lyrics_rx {
+            if let Ok((path, res)) = rx.try_recv() {
+                self.local_lyrics_fetching = false;
+                self.local_lyrics_rx = None;
+                match res {
+                    Ok(Some(fetched)) => {
+                        if let Some(d) = self.inspected_details.as_mut() {
+                            if d.path == path {
+                                if let Some(lrc) = &fetched.synced_lyrics_lrc {
+                                    let parsed = parse_lrc_text(lrc);
+                                    if !parsed.is_empty() {
+                                        d.synced_lyrics = parsed;
+                                        self.local_fetched_lrc = Some((path.clone(), lrc.clone()));
+                                    }
+                                }
+                                if d.lyrics.is_none() {
+                                    d.lyrics = fetched.best_plain_text();
+                                }
+                            }
+                        }
+                        if fetched.instrumental && fetched.synced_lyrics_lrc.is_none() {
+                            let msg = self.tr().lyrics_instrumental;
+                            self.set_toast(msg);
+                        }
+                    }
+                    Ok(None) => {
+                        let msg = self.tr().lyrics_not_found;
+                        self.set_toast(msg);
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+            }
+        }
+
+        // 2. Record live radio Recently Played history whenever ICY StreamTitle changes
+        let live_info = self.audio.live_info();
+        if self.audio.is_live_stream() {
+            if let Some(info) = &live_info {
+                if let Some(np) = info.now_playing.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    if normalize_artwork_track_key(np).is_some() {
+                        let st_name = if !info.station_name.trim().is_empty() {
+                            info.station_name.trim().to_string()
+                        } else {
+                            self.playing_radio_station()
+                                .map(|s| s.name.clone())
+                                .unwrap_or_else(|| "Radio".to_string())
+                        };
+                        let hist_key = (st_name.clone(), np.to_string());
+                        if self.radio_history_last_key.as_ref() != Some(&hist_key) {
+                            self.radio_history_last_key = Some(hist_key);
+                            let ts = format_local_timestamp();
+                            let time_hm = if ts.len() >= 13 {
+                                format!("{}:{}", &ts[9..11], &ts[11..13])
+                            } else {
+                                "--:--".to_string()
+                            };
+                            self.radio_history.push_front(RadioHistoryEntry {
+                                time_hm,
+                                station_name: st_name,
+                                raw_title: np.to_string(),
+                            });
+                            while self.radio_history.len() > 30 {
+                                self.radio_history.pop_back();
+                            }
+                            if self.radio_info_sub_tab == RadioInfoSubTab::Lyrics {
+                                self.start_radio_lyrics_fetch(np);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.config.radio_fetch_artwork {
+            if self.radio_cover_texture.is_some()
+                || self.radio_cover_key.is_some()
+                || self.radio_cover_rx.is_some()
+            {
+                self.radio_cover_key = None;
+                self.radio_cover_texture = None;
+                self.radio_cover_rx = None;
+                self.radio_cover_fetching = false;
+            }
+            return;
+        }
+
+        if let Some(rx) = &self.radio_cover_rx {
+            if let Ok((key, art_opt)) = rx.try_recv() {
+                self.radio_cover_fetching = false;
+                self.radio_cover_rx = None;
+                if self.radio_cover_key.as_deref() == Some(key.as_str()) {
+                    self.radio_cover_texture = art_opt
+                        .as_ref()
+                        .and_then(|art| decode_cover_texture_key(ctx, &art.bytes, &key));
+                }
+            }
+        }
+
+        if !self.is_radio_active() {
+            return;
+        }
+
+        let now_playing = live_info
+            .as_ref()
+            .and_then(|i| i.now_playing.clone())
+            .filter(|t| !t.trim().is_empty());
+        let station_favicon = self
+            .inspected_or_playing_radio_station()
+            .and_then(|st| st.favicon);
+
+        let desired_key = now_playing
+            .as_deref()
+            .and_then(normalize_artwork_track_key)
+            .or_else(|| station_favicon.as_ref().map(|u| format!("url:{u}")));
+
+        if desired_key == self.radio_cover_key {
+            return;
+        }
+
+        self.radio_cover_key = desired_key.clone();
+        self.radio_cover_texture = None;
+        self.radio_cover_rx = None;
+        self.radio_cover_fetching = false;
+
+        let Some(key) = desired_key else {
+            return;
+        };
+
+        self.radio_cover_fetching = true;
+        let (tx, rx) = mpsc::channel();
+        self.radio_cover_rx = Some(rx);
+        std::thread::spawn(move || {
+            let art = if let Some(np) = now_playing.as_deref() {
+                fetch_live_track_artwork(np)
+                    .or_else(|| station_favicon.as_deref().and_then(fetch_artwork_url))
+            } else {
+                station_favicon.as_deref().and_then(fetch_artwork_url)
+            };
+            let _ = tx.send((key, art));
+        });
     }
 
     fn is_radio_active(&self) -> bool {
@@ -2492,7 +2795,12 @@ impl NanoAmpApp {
                     }
                 }
 
-                let title_w = (ui.available_width() - 134.0).max(60.0);
+                let right_ctrl_reserve = if cfg!(target_os = "windows") {
+                    182.0
+                } else {
+                    134.0
+                };
+                let title_w = (ui.available_width() - right_ctrl_reserve).max(60.0);
                 let live_info = self.audio.live_info();
                 let title_txt = if let Some(info) = &live_info {
                     if info.buffering {
@@ -2541,6 +2849,20 @@ impl NanoAmpApp {
                         self.config.always_on_top = !self.config.always_on_top;
                         self.apply_always_on_top(ctx);
                         self.mark_config_dirty();
+                    }
+                    if cfg!(target_os = "windows") {
+                        if bevel_button(ui, "↓", 20.0, false, pal)
+                            .on_hover_text(s.dock_bottom_tip)
+                            .clicked()
+                        {
+                            self.dragger.dock_vertical(false);
+                        }
+                        if bevel_button(ui, "↑", 20.0, false, pal)
+                            .on_hover_text(s.dock_top_tip)
+                            .clicked()
+                        {
+                            self.dragger.dock_vertical(true);
+                        }
                     }
                 });
             });
@@ -3065,29 +3387,55 @@ impl NanoAmpApp {
 
                 let _ = lcd_box(ui, Vec2::new(84.0, 84.0), pal, |ui| {
                     if is_live_stream {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(78.0, 78.0), Sense::click());
-                        let p = ui.painter();
-                        let c = rect.center() + Vec2::new(0.0, -4.0);
-                        let wave_col = if self.audio.is_buffering() {
-                            pal.lcd_amber
+                        if let Some(tex) = &self.radio_cover_texture {
+                            let img = egui::Image::new(tex)
+                                .fit_to_exact_size(Vec2::new(78.0, 78.0))
+                                .sense(Sense::click());
+                            let resp = ui.add(img).on_hover_text(s.tip_cover);
+                            let r = resp.rect;
+                            let badge = Rect::from_min_max(
+                                Pos2::new(r.right() - 32.0, r.bottom() - 13.0),
+                                Pos2::new(r.right() - 1.0, r.bottom() - 1.0),
+                            );
+                            let p = ui.painter();
+                            p.rect_filled(badge, 1.5, Color32::from_rgba_unmultiplied(8, 12, 16, 215));
+                            p.text(
+                                badge.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "LIVE",
+                                FontId::monospace(8.5),
+                                pal.lcd_red,
+                            );
+                            if resp.clicked() {
+                                self.config.show_prompt = !self.config.show_prompt;
+                                self.sync_window_height(ctx);
+                                self.mark_config_dirty();
+                            }
                         } else {
-                            pal.lcd_cyan
-                        };
-                        p.circle_stroke(c, 25.0, Stroke::new(1.3_f32, wave_col.gamma_multiply(0.45)));
-                        p.circle_stroke(c, 16.0, Stroke::new(1.5_f32, wave_col.gamma_multiply(0.75)));
-                        p.circle_filled(c, 5.5, pal.lcd_red);
-                        p.text(
-                            Pos2::new(rect.center().x, rect.bottom() - 10.0),
-                            egui::Align2::CENTER_CENTER,
-                            "ON AIR",
-                            FontId::monospace(9.5),
-                            pal.lcd_amber,
-                        );
-                        if resp.on_hover_text(s.tip_cover).clicked() {
-                            self.config.show_prompt = !self.config.show_prompt;
-                            self.sync_window_height(ctx);
-                            self.mark_config_dirty();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(78.0, 78.0), Sense::click());
+                            let p = ui.painter();
+                            let c = rect.center() + Vec2::new(0.0, -4.0);
+                            let wave_col = if self.audio.is_buffering() {
+                                pal.lcd_amber
+                            } else {
+                                pal.lcd_cyan
+                            };
+                            p.circle_stroke(c, 25.0, Stroke::new(1.3_f32, wave_col.gamma_multiply(0.45)));
+                            p.circle_stroke(c, 16.0, Stroke::new(1.5_f32, wave_col.gamma_multiply(0.75)));
+                            p.circle_filled(c, 5.5, pal.lcd_red);
+                            p.text(
+                                Pos2::new(rect.center().x, rect.bottom() - 10.0),
+                                egui::Align2::CENTER_CENTER,
+                                "ON AIR",
+                                FontId::monospace(9.5),
+                                pal.lcd_amber,
+                            );
+                            if resp.on_hover_text(s.tip_cover).clicked() {
+                                self.config.show_prompt = !self.config.show_prompt;
+                                self.sync_window_height(ctx);
+                                self.mark_config_dirty();
+                            }
                         }
                     } else if let Some(tex) = &self.cover_texture {
                         let img = egui::Image::new(tex)
@@ -3993,6 +4341,37 @@ impl NanoAmpApp {
                                 ui.ctx().copy_text(payload);
                                 self.set_toast(s.toast_copied);
                             }
+                            if self.prompt_tab == PromptTab::Lyrics {
+                                let can_save_lrc = self
+                                    .local_fetched_lrc
+                                    .as_ref()
+                                    .map(|(p, _)| p == &details.path)
+                                    .unwrap_or(false);
+                                if can_save_lrc
+                                    && bevel_button(ui, s.lyrics_save_lrc, 76.0, true, pal)
+                                        .clicked()
+                                {
+                                    self.save_fetched_lrc_for_inspected();
+                                }
+                                if details.synced_lyrics.is_empty() {
+                                    let fetch_lbl = if self.local_lyrics_fetching {
+                                        "..."
+                                    } else {
+                                        s.lyrics_fetch_btn
+                                    };
+                                    if bevel_button(
+                                        ui,
+                                        fetch_lbl,
+                                        92.0,
+                                        self.local_lyrics_fetching,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_local_lyrics_fetch(&details);
+                                    }
+                                }
+                            }
                         });
                     });
                 });
@@ -4140,6 +4519,20 @@ impl NanoAmpApp {
                         let _ = open::that(hp);
                     }
                 }
+                if led_toggle_pill(
+                    ui,
+                    "ART",
+                    self.config.radio_fetch_artwork,
+                    pal.lcd_cyan,
+                    pal,
+                )
+                .on_hover_text(s.radio_art_tip)
+                .clicked()
+                {
+                    self.config.radio_fetch_artwork = !self.config.radio_fetch_artwork;
+                    self.mark_config_dirty();
+                    self.sync_active_recorder_settings();
+                }
                 if led_toggle_pill(ui, rec_lbl, rec_active, pal.lcd_red, pal)
                     .on_hover_text(s.rec_tip)
                     .clicked()
@@ -4158,6 +4551,19 @@ impl NanoAmpApp {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        if let Some(tex) = &self.radio_cover_texture {
+                            Frame::new()
+                                .fill(Color32::from_rgb(6, 10, 14))
+                                .stroke(Stroke::new(1.0_f32, pal.bevel_light))
+                                .inner_margin(Margin::same(1))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(Vec2::new(72.0, 72.0)),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(&station.name)
@@ -4219,6 +4625,227 @@ impl NanoAmpApp {
                         });
                     });
                 });
+
+            // Sub-panel controls: Recently Played History & Online LRCLIB Lyrics
+            ui.add_space(4.0);
+            let mut fetch_lyrics_for: Option<String> = None;
+            let mut clear_history = false;
+            let current_np = live_info
+                .and_then(|i| i.now_playing.clone())
+                .filter(|t| !t.trim().is_empty());
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let hist_lbl = format!("{} ({})", s.radio_history_tab, self.radio_history.len());
+                if led_toggle_pill(
+                    ui,
+                    &hist_lbl,
+                    self.radio_info_sub_tab == RadioInfoSubTab::History,
+                    pal.lcd_cyan,
+                    pal,
+                )
+                .clicked()
+                {
+                    self.radio_info_sub_tab =
+                        if self.radio_info_sub_tab == RadioInfoSubTab::History {
+                            RadioInfoSubTab::None
+                        } else {
+                            RadioInfoSubTab::History
+                        };
+                }
+                if led_toggle_pill(
+                    ui,
+                    s.tab_lyrics,
+                    self.radio_info_sub_tab == RadioInfoSubTab::Lyrics,
+                    pal.lcd_green,
+                    pal,
+                )
+                .clicked()
+                {
+                    if self.radio_info_sub_tab == RadioInfoSubTab::Lyrics {
+                        self.radio_info_sub_tab = RadioInfoSubTab::None;
+                    } else {
+                        self.radio_info_sub_tab = RadioInfoSubTab::Lyrics;
+                        if let Some(np) = &current_np {
+                            fetch_lyrics_for = Some(np.clone());
+                        }
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.radio_info_sub_tab == RadioInfoSubTab::History
+                        && !self.radio_history.is_empty()
+                        && bevel_button(ui, s.btn_clear, 54.0, false, pal).clicked()
+                    {
+                        clear_history = true;
+                    } else if self.radio_info_sub_tab == RadioInfoSubTab::Lyrics {
+                        if let Some(Ok(Some(fetched))) = &self.radio_lyrics_result {
+                            if let Some(text) = fetched.best_plain_text() {
+                                if bevel_button(ui, s.btn_copy_lyrics, 92.0, false, pal).clicked() {
+                                    ui.ctx().copy_text(text);
+                                    self.set_toast(s.toast_copied);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+            if self.radio_info_sub_tab == RadioInfoSubTab::History {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(pal.lcd_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.bevel_dark))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if self.radio_history.is_empty() {
+                            ui.label(
+                                RichText::new(s.radio_history_empty)
+                                    .font(FontId::monospace(10.5))
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("radio_history_scroll")
+                                .max_height(112.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let mut copied_title: Option<String> = None;
+                                    for entry in &self.radio_history {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("[{}]", entry.time_hm))
+                                                    .font(FontId::monospace(9.5))
+                                                    .color(pal.text_muted),
+                                            );
+                                            if bevel_button(ui, "LYR", 34.0, false, pal)
+                                                .on_hover_text(s.lyrics_fetch_btn)
+                                                .clicked()
+                                            {
+                                                fetch_lyrics_for = Some(entry.raw_title.clone());
+                                            }
+                                            let row_txt = format!(
+                                                "{}  •  {}",
+                                                entry.raw_title, entry.station_name
+                                            );
+                                            let lbl = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(row_txt)
+                                                            .font(FontId::monospace(10.5))
+                                                            .color(pal.lcd_green),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_text(s.radio_history_copy_tip);
+                                            if lbl.clicked() {
+                                                copied_title = Some(entry.raw_title.clone());
+                                            }
+                                        });
+                                    }
+                                    if let Some(t) = copied_title {
+                                        ui.ctx().copy_text(t);
+                                        self.set_toast(s.toast_copied);
+                                    }
+                                });
+                        }
+                    });
+            } else if self.radio_info_sub_tab == RadioInfoSubTab::Lyrics {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(pal.lcd_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.bevel_dark))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if let Some(q) = &self.radio_lyrics_query {
+                            ui.label(
+                                RichText::new(format!("♫  {q}"))
+                                    .font(FontId::monospace(10.5))
+                                    .color(pal.lcd_amber)
+                                    .strong(),
+                            );
+                            ui.add_space(3.0);
+                        }
+                        if self.radio_lyrics_fetching {
+                            ui.label(
+                                RichText::new(s.lyrics_fetching)
+                                    .font(FontId::monospace(10.5))
+                                    .color(pal.lcd_cyan),
+                            );
+                        } else {
+                            match &self.radio_lyrics_result {
+                                Some(Ok(Some(fetched))) => {
+                                    if let Some(text) = fetched.best_plain_text() {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("radio_live_lyrics_scroll")
+                                            .max_height(132.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                for line in text.lines() {
+                                                    let trimmed = line.trim();
+                                                    if trimmed.is_empty() {
+                                                        ui.add_space(5.0);
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(trimmed)
+                                                                .font(FontId::proportional(12.0))
+                                                                .color(pal.text_main),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                    } else if fetched.instrumental {
+                                        ui.label(
+                                            RichText::new(s.lyrics_instrumental)
+                                                .font(FontId::monospace(10.5))
+                                                .color(pal.lcd_cyan),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(s.lyrics_not_found)
+                                                .font(FontId::monospace(10.5))
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+                                }
+                                Some(Ok(None)) => {
+                                    ui.label(
+                                        RichText::new(s.lyrics_not_found)
+                                            .font(FontId::monospace(10.5))
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                                Some(Err(e)) => {
+                                    ui.label(
+                                        RichText::new(e)
+                                            .font(FontId::monospace(10.0))
+                                            .color(pal.lcd_red),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new(s.no_lyrics_found)
+                                            .font(FontId::monospace(10.5))
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            }
+
+            if clear_history {
+                self.radio_history.clear();
+                self.radio_history_last_key = None;
+            }
+            if let Some(title_q) = fetch_lyrics_for {
+                self.radio_info_sub_tab = RadioInfoSubTab::Lyrics;
+                self.start_radio_lyrics_fetch(&title_q);
+            }
         });
     }
 
@@ -4795,6 +5422,25 @@ impl NanoAmpApp {
                         self.scroll_to_playing_radio = true;
                     }
                 }
+                if led_toggle_pill(
+                    ui,
+                    "PROXY",
+                    self.config.radio_proxy_url.is_some() || self.show_proxy_bar,
+                    if self.config.radio_proxy_url.is_some() {
+                        pal.lcd_amber
+                    } else {
+                        pal.lcd_cyan
+                    },
+                    pal,
+                )
+                .on_hover_text(s.radio_proxy_tip)
+                .clicked()
+                {
+                    self.show_proxy_bar = !self.show_proxy_bar;
+                    if self.show_proxy_bar {
+                        self.proxy_input = self.config.radio_proxy_url.clone().unwrap_or_default();
+                    }
+                }
                 let _ = led_toggle_pill(ui, s.tab_radio, true, pal.lcd_cyan, pal);
                 if led_toggle_pill(ui, s.tab_files, false, pal.lcd_green, pal).clicked() {
                     self.playlist_mode = PlaylistViewMode::Files;
@@ -5334,6 +5980,68 @@ impl NanoAmpApp {
                 }
             });
 
+            // Optional inline HTTP/HTTPS Proxy bar (proxy-or-fail)
+            if self.show_proxy_bar {
+                ui.add_space(4.0);
+                let mut apply_proxy = false;
+                let mut clear_proxy = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PROXY:")
+                            .font(FontId::monospace(10.0))
+                            .color(pal.lcd_amber),
+                    );
+                    let proxy_w = (ui.available_width() - 156.0).max(140.0);
+                    let presp = ui.add_sized(
+                        [proxy_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.proxy_input)
+                            .hint_text(s.radio_proxy_hint)
+                            .font(FontId::monospace(10.5))
+                            .text_color(pal.lcd_cyan),
+                    );
+                    if presp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        apply_proxy = true;
+                    }
+                    if bevel_button(ui, "OK", 38.0, true, pal).clicked() {
+                        apply_proxy = true;
+                    }
+                    if bevel_button(ui, s.btn_clear, 54.0, false, pal).clicked() {
+                        clear_proxy = true;
+                    }
+                    if bevel_button(ui, "×", 22.0, false, pal).clicked() {
+                        self.show_proxy_bar = false;
+                    }
+                });
+                if clear_proxy {
+                    self.proxy_input.clear();
+                    self.config.radio_proxy_url = None;
+                    set_radio_proxy(None);
+                    self.mark_config_dirty();
+                    self.show_proxy_bar = false;
+                    let msg = s.radio_proxy_cleared;
+                    self.set_toast(msg);
+                } else if apply_proxy {
+                    match validate_proxy_url(&self.proxy_input) {
+                        Ok(Some(valid)) => {
+                            self.config.radio_proxy_url = Some(valid.clone());
+                            set_radio_proxy(Some(valid.clone()));
+                            self.mark_config_dirty();
+                            self.show_proxy_bar = false;
+                            self.set_toast(format!("{} {valid}", s.radio_proxy_saved));
+                        }
+                        Ok(None) => {
+                            self.config.radio_proxy_url = None;
+                            set_radio_proxy(None);
+                            self.mark_config_dirty();
+                            self.show_proxy_bar = false;
+                            let msg = s.radio_proxy_cleared;
+                            self.set_toast(msg);
+                        }
+                        Err(err) => self.set_toast(err),
+                    }
+                }
+            }
+
             // Optional inline Add / Import URL bar (Curated mode)
             if !is_online_tab && self.show_add_radio_bar {
                 ui.add_space(4.0);
@@ -5368,6 +6076,38 @@ impl NanoAmpApp {
                 });
                 if trigger_import {
                     self.start_radio_import();
+                }
+                if !self.config.radio_subscriptions.is_empty() {
+                    ui.add_space(3.0);
+                    let mut remove_sub: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(s.radio_subs_label)
+                                .font(FontId::monospace(9.5))
+                                .color(pal.text_muted),
+                        );
+                        for sub_url in &self.config.radio_subscriptions {
+                            let short = sub_url
+                                .rsplit('/')
+                                .next()
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or(sub_url);
+                            let chip_lbl = format!("{} ×", truncate_label(short, 24));
+                            if bevel_button(ui, &chip_lbl, (chip_lbl.len() as f32 * 6.5 + 14.0).clamp(56.0, 180.0), false, pal)
+                                .on_hover_text(sub_url)
+                                .clicked()
+                            {
+                                remove_sub = Some(sub_url.clone());
+                            }
+                        }
+                    });
+                    if let Some(rm) = remove_sub {
+                        self.config.radio_subscriptions.retain(|u| u != &rm);
+                        self.mark_config_dirty();
+                        let msg = s.radio_sub_removed;
+                        self.set_toast(msg);
+                        self.start_radio_sync();
+                    }
                 }
             }
 
@@ -5976,6 +6716,7 @@ impl eframe::App for NanoAmpApp {
 
         self.poll_scanner(ctx);
         self.poll_radio_tasks();
+        self.poll_radio_artwork(ctx);
 
         // Poll async audio device list refresh (never blocks UI on flaky Bluetooth/USB drivers)
         if let Some(rx) = &self.devices_rx {
@@ -6150,6 +6891,9 @@ impl eframe::App for NanoAmpApp {
             || self.radio_syncing
             || self.radio_importing
             || self.radio_online_searching
+            || self.radio_cover_fetching
+            || self.radio_lyrics_fetching
+            || self.local_lyrics_fetching
             || self.audio.is_buffering()
             || bars_settling
         {
@@ -7421,12 +8165,19 @@ fn decode_cover_texture(
     bytes: &[u8],
     path: &Path,
 ) -> Option<TextureHandle> {
+    decode_cover_texture_key(ctx, bytes, &format!("cover:{}", path.display()))
+}
+
+fn decode_cover_texture_key(
+    ctx: &egui::Context,
+    bytes: &[u8],
+    texture_key: &str,
+) -> Option<TextureHandle> {
     let img = image::load_from_memory(bytes).ok()?;
     let thumb = img.thumbnail(256, 256).to_rgba8();
     let size = [thumb.width() as usize, thumb.height() as usize];
     let color_image = ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
-    let name = format!("cover:{}", path.display());
-    Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
+    Some(ctx.load_texture(texture_key.to_string(), color_image, TextureOptions::LINEAR))
 }
 
 fn star_toggle_pill(ui: &mut Ui, label: &str, on: bool, pal: ThemePalette) -> Response {

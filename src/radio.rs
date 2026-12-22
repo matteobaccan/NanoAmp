@@ -6,6 +6,7 @@
 use crate::config::{RadioRecordMode, RadioSplitMode};
 use flate2::read::DeflateDecoder;
 use lofty::config::WriteOptions;
+use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, TagExt};
 use lofty::tag::{Tag, TagType};
 use rodio::Source;
@@ -28,7 +29,7 @@ use symphonia::core::codecs::{
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::{FormatOptions, FormatReader, Packet};
 use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 
 pub const RECOMMENDED_REPO_URL: &str = "https://github.com/deroverda/recommended-radio-streams";
@@ -109,6 +110,8 @@ pub struct RadioStation {
     pub genre: String,
     pub homepage: Option<String>,
     #[serde(default)]
+    pub favicon: Option<String>,
+    #[serde(default)]
     pub custom: bool,
 }
 
@@ -140,6 +143,36 @@ pub struct LiveStreamInfo {
     pub buffering: bool,
 }
 
+static RADIO_PROXY_URL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Validates and normalizes an optional HTTP/HTTPS proxy URL (e.g. `http://127.0.0.1:8080`).
+pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Proxy URL must start with http:// or https://".to_string());
+    }
+    ureq::Proxy::new(trimmed).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Applies the active HTTP/HTTPS proxy globally for all radio & metadata HTTP requests.
+pub fn set_radio_proxy(proxy_url: Option<String>) {
+    if let Ok(mut guard) = RADIO_PROXY_URL.lock() {
+        *guard = proxy_url.and_then(|s| validate_proxy_url(&s).ok().flatten());
+    }
+}
+
+pub fn current_radio_proxy() -> Option<String> {
+    RADIO_PROXY_URL.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn has_radio_proxy() -> bool {
+    current_radio_proxy().is_some()
+}
+
 fn http_agent() -> ureq::Agent {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let tls = ureq::tls::TlsConfig::builder()
@@ -152,15 +185,19 @@ fn http_agent() -> ureq::Agent {
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
 
-    ureq::Agent::config_builder()
+    let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(8)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(15)))
         .user_agent(USER_AGENT)
         .max_redirects(6)
-        .tls_config(tls)
-        .build()
-        .into()
+        .tls_config(tls);
+    if let Some(proxy_str) = current_radio_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_str) {
+            cfg = cfg.proxy(Some(proxy));
+        }
+    }
+    cfg.build().into()
 }
 
 fn resp_header_str<'a>(resp: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
@@ -260,6 +297,55 @@ pub fn fetch_recommended_directory() -> Result<Vec<RadioStation>, String> {
     Ok(combined)
 }
 
+/// Returns true when `raw_url` looks like a remote radio playlist file (`.m3u`, `.m3u8`, `.pls`,
+/// `.txt`, or GitHub raw/gist URL) suitable for recurring `↻ SYNC` subscriptions.
+pub fn is_playlist_list_url(raw_url: &str) -> bool {
+    let lower = raw_url.trim().to_ascii_lowercase();
+    lower.ends_with(".m3u")
+        || lower.ends_with(".m3u8")
+        || lower.ends_with(".pls")
+        || lower.ends_with(".txt")
+        || lower.contains("gist.githubusercontent.com")
+        || lower.contains("raw.githubusercontent.com")
+}
+
+/// Downloads the official CC0 directory AND refreshes any user-subscribed external `.m3u`/`.pls`
+/// playlist URLs, merging & caching the combined station list in `radio_directory.json`.
+pub fn fetch_directory_with_subscriptions(
+    subscriptions: &[String],
+) -> Result<Vec<RadioStation>, String> {
+    let mut combined = fetch_recommended_directory()?;
+    if subscriptions.is_empty() {
+        return Ok(combined);
+    }
+
+    let mut handles = Vec::with_capacity(subscriptions.len());
+    for sub_url in subscriptions {
+        let u = sub_url.trim().to_string();
+        if u.is_empty() {
+            continue;
+        }
+        handles.push(std::thread::spawn(move || {
+            import_stations_from_url(&u, None).ok()
+        }));
+    }
+
+    let mut seen_urls: HashSet<String> = combined.iter().map(|s| s.url.clone()).collect();
+    for h in handles {
+        if let Ok(Some(list)) = h.join() {
+            for mut st in list {
+                if seen_urls.insert(st.url.clone()) {
+                    st.custom = false;
+                    combined.push(st);
+                }
+            }
+        }
+    }
+
+    save_cached_directory(&combined);
+    Ok(combined)
+}
+
 // ============================================================================
 // RadioBrowser API Online Search (50,000+ community stations, zero API key)
 // ============================================================================
@@ -303,6 +389,7 @@ pub struct RadioBrowserStation {
     pub name: String,
     pub url: String,
     pub homepage: Option<String>,
+    pub favicon: Option<String>,
     pub country_code: String,
     pub tags: String,
     pub codec: String,
@@ -358,6 +445,7 @@ impl RadioBrowserStation {
             url: self.url.clone(),
             genre,
             homepage: self.homepage.clone(),
+            favicon: self.favicon.clone(),
             custom: true,
         }
     }
@@ -381,6 +469,8 @@ struct RawRadioBrowserStation {
     url_resolved: String,
     #[serde(default)]
     homepage: String,
+    #[serde(default)]
+    favicon: String,
     #[serde(default)]
     countrycode: String,
     #[serde(default)]
@@ -509,6 +599,12 @@ pub fn parse_radio_browser_stations_json(
         } else {
             None
         };
+        let fav = item.favicon.trim();
+        let favicon = if fav.starts_with("http://") || fav.starts_with("https://") {
+            Some(fav.to_string())
+        } else {
+            None
+        };
 
         let tags = item
             .tags
@@ -524,6 +620,7 @@ pub fn parse_radio_browser_stations_json(
             name,
             url: chosen_url.to_string(),
             homepage,
+            favicon,
             country_code: item.countrycode.trim().to_ascii_uppercase(),
             tags,
             codec,
@@ -693,12 +790,7 @@ pub fn import_stations_from_url(raw_url: &str, custom_name: Option<&str>) -> Res
         return Err("URL must start with http:// or https://".to_string());
     }
 
-    let lower = url.to_ascii_lowercase();
-    let looks_like_list = lower.ends_with(".m3u")
-        || lower.ends_with(".pls")
-        || lower.ends_with(".txt")
-        || lower.contains("gist.githubusercontent.com")
-        || lower.contains("raw.githubusercontent.com");
+    let looks_like_list = is_playlist_list_url(url);
 
     if looks_like_list {
         let agent = http_agent();
@@ -736,6 +828,7 @@ pub fn import_stations_from_url(raw_url: &str, custom_name: Option<&str>) -> Res
         url: url.to_string(),
         genre: "Custom".to_string(),
         homepage: None,
+        favicon: None,
         custom: true,
     }])
 }
@@ -751,6 +844,7 @@ pub fn parse_radio_m3u(content: &str, default_genre: &str, custom: bool) -> Vec<
     let mut pending_name: Option<String> = None;
     let mut pending_homepage: Option<String> = None;
     let mut pending_group: Option<String> = None;
+    let mut pending_logo: Option<String> = None;
 
     for raw in content.lines() {
         let line = raw.trim().trim_start_matches('\u{feff}');
@@ -782,6 +876,11 @@ pub fn parse_radio_m3u(content: &str, default_genre: &str, custom: bool) -> Vec<
             if let Some(g) = extract_quoted_attr(rest, "group-title=") {
                 pending_group = Some(g);
             }
+            if let Some(logo) = extract_quoted_attr(rest, "tvg-logo=") {
+                if logo.starts_with("http://") || logo.starts_with("https://") {
+                    pending_logo = Some(logo);
+                }
+            }
             if let Some((_, title)) = rest.split_once(',') {
                 let t = title.trim();
                 if !t.is_empty() {
@@ -803,17 +902,20 @@ pub fn parse_radio_m3u(content: &str, default_genre: &str, custom: bool) -> Vec<
                     .take()
                     .unwrap_or_else(|| current_group.clone());
                 let homepage = pending_homepage.take();
+                let favicon = pending_logo.take();
                 out.push(RadioStation {
                     name,
                     url,
                     genre,
                     homepage,
+                    favicon,
                     custom,
                 });
             } else {
                 pending_name = None;
                 pending_homepage = None;
                 pending_group = None;
+                pending_logo = None;
             }
         }
     }
@@ -866,6 +968,7 @@ pub fn parse_any_playlist_text(content: &str, default_genre: &str, custom: bool)
                 url,
                 genre: default_genre.to_string(),
                 homepage: None,
+                favicon: None,
                 custom,
             })
             .collect();
@@ -894,6 +997,7 @@ pub fn parse_any_playlist_text(content: &str, default_genre: &str, custom: bool)
                     url,
                     genre: default_genre.to_string(),
                     homepage: None,
+                    favicon: None,
                     custom,
                 });
             }
@@ -1066,8 +1170,9 @@ fn open_http_or_icy_stream(
         }
         Err(ureq_err) => {
             // Vintage SHOUTcast v1 servers respond with `ICY 200 OK`, which strict HTTP/1.1
-            // clients reject. Fall back to a lightweight raw TCP/ICY socket for `http://` URLs!
-            if url.starts_with("http://") {
+            // clients reject. Fall back to a lightweight raw TCP/ICY socket for `http://` URLs
+            // ONLY when no HTTP proxy is configured (proxy-or-fail: never leak direct TCP!).
+            if url.starts_with("http://") && !has_radio_proxy() {
                 if let Ok(opened) = open_raw_icy_v1(url, info) {
                     return Ok(opened);
                 }
@@ -1544,6 +1649,8 @@ pub struct RadioRecordSettings {
     pub max_mins: u32,
     /// Track-split strategy in `ByTrack` mode (`Auto` ±20 s silence/dip or fixed audio-time delay).
     pub split_mode: RadioSplitMode,
+    /// When true, embed live cover art (`APIC` ID3v2) into recorded MP3 files.
+    pub embed_artwork: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2788,12 +2895,38 @@ impl RadioRecorder {
             let station = cur.station_name;
             let genre = cur.station_genre;
             let title = cur.track_title;
+            let embed_art = self
+                .settings
+                .as_ref()
+                .map(|s| s.embed_artwork)
+                .unwrap_or(false);
             if sync_tag {
-                let _ = tag_recorded_mp3(&final_path, &station, genre.as_deref(), title.as_deref());
+                let art = if embed_art {
+                    title.as_deref().and_then(cached_track_artwork_only)
+                } else {
+                    None
+                };
+                let _ = tag_recorded_mp3(
+                    &final_path,
+                    &station,
+                    genre.as_deref(),
+                    title.as_deref(),
+                    art.as_ref(),
+                );
             } else {
                 std::thread::spawn(move || {
-                    let _ =
-                        tag_recorded_mp3(&final_path, &station, genre.as_deref(), title.as_deref());
+                    let art = if embed_art {
+                        title.as_deref().and_then(fetch_live_track_artwork)
+                    } else {
+                        None
+                    };
+                    let _ = tag_recorded_mp3(
+                        &final_path,
+                        &station,
+                        genre.as_deref(),
+                        title.as_deref(),
+                        art.as_ref(),
+                    );
                 });
             }
         }
@@ -3101,11 +3234,498 @@ pub fn split_artist_title(raw: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
+// ============================================================================
+// Live Radio Cover Art Lookup (iTunes + Deezer, Zero API Key) & Shared Cache
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioArtwork {
+    pub bytes: Vec<u8>,
+    pub mime_is_png: bool,
+}
+
+const MAX_ARTWORK_CACHE_ENTRIES: usize = 64;
+const MAX_ARTWORK_DOWNLOAD_BYTES: u64 = 1536 * 1024;
+
+static RADIO_ARTWORK_CACHE: Mutex<Option<VecDeque<(String, Option<RadioArtwork>)>>> =
+    Mutex::new(None);
+
+fn artwork_cache_get(key: &str) -> Option<Option<RadioArtwork>> {
+    let guard = RADIO_ARTWORK_CACHE.lock().ok()?;
+    let queue = guard.as_ref()?;
+    queue.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+fn artwork_cache_put(key: String, value: Option<RadioArtwork>) {
+    let Ok(mut guard) = RADIO_ARTWORK_CACHE.lock() else {
+        return;
+    };
+    let queue = guard.get_or_insert_with(|| VecDeque::with_capacity(MAX_ARTWORK_CACHE_ENTRIES));
+    if let Some(pos) = queue.iter().position(|(k, _)| k == &key) {
+        queue.remove(pos);
+    }
+    if queue.len() >= MAX_ARTWORK_CACHE_ENTRIES {
+        queue.pop_front();
+    }
+    queue.push_back((key, value));
+}
+
+/// Normalizes a live ICY `StreamTitle` for artwork lookup/caching.
+/// Returns `None` for non-song strings (station URLs, commercials, overly short text).
+pub fn normalize_artwork_track_key(raw_title: &str) -> Option<String> {
+    let cleaned = clean_radio_browser_text(raw_title);
+    if cleaned.len() < 4 {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+        || lower.starts_with("commercial")
+        || lower.starts_with("advert")
+        || lower == "unknown"
+        || lower == "live"
+    {
+        return None;
+    }
+    Some(format!("track:{lower}"))
+}
+
+/// Non-blocking RAM-cache lookup used during synchronous shutdown tagging so exit stays instant.
+pub fn cached_track_artwork_only(raw_title: &str) -> Option<RadioArtwork> {
+    let key = normalize_artwork_track_key(raw_title)?;
+    artwork_cache_get(&key).flatten()
+}
+
+fn detect_image_mime_is_png(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        Some(true)
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn download_validated_artwork(agent: &ureq::Agent, url: &str) -> Option<RadioArtwork> {
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return None;
+    }
+    let resp = agent.get(u).call().ok()?;
+    let mut bytes = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take(MAX_ARTWORK_DOWNLOAD_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mime_is_png = detect_image_mime_is_png(&bytes)?;
+    Some(RadioArtwork { bytes, mime_is_png })
+}
+
+fn artwork_query_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn candidate_matches_query(query_tokens: &[String], artist: &str, track: &str) -> bool {
+    if query_tokens.is_empty() {
+        return true;
+    }
+    let hay = format!("{} {}", artist.to_lowercase(), track.to_lowercase());
+    let matched = query_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+    let required = if query_tokens.len() <= 2 { 1 } else { 2 };
+    matched >= required
+}
+
+#[derive(Debug, Deserialize)]
+struct ItunesSearchResp {
+    #[serde(default)]
+    results: Vec<ItunesTrackItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ItunesTrackItem {
+    #[serde(default, rename = "artistName")]
+    artist_name: String,
+    #[serde(default, rename = "trackName")]
+    track_name: String,
+    #[serde(default, rename = "artworkUrl100")]
+    artwork_url_100: String,
+}
+
+fn parse_itunes_artwork_url(body: &str, query_tokens: &[String]) -> Option<String> {
+    let parsed: ItunesSearchResp = serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
+    for item in parsed.results {
+        if item.artwork_url_100.trim().is_empty() {
+            continue;
+        }
+        if candidate_matches_query(query_tokens, &item.artist_name, &item.track_name) {
+            let upgraded = item
+                .artwork_url_100
+                .trim()
+                .replace("100x100bb", "600x600bb")
+                .replace("100x100", "600x600");
+            return Some(upgraded);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerSearchResp {
+    #[serde(default)]
+    data: Vec<DeezerTrackItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeezerTrackItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: DeezerArtistItem,
+    #[serde(default)]
+    album: DeezerAlbumItem,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeezerArtistItem {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeezerAlbumItem {
+    #[serde(default)]
+    cover_big: String,
+    #[serde(default)]
+    cover_medium: String,
+}
+
+fn parse_deezer_artwork_url(body: &str, query_tokens: &[String]) -> Option<String> {
+    let parsed: DeezerSearchResp = serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
+    for item in parsed.data {
+        let cover = if !item.album.cover_big.trim().is_empty() {
+            item.album.cover_big.trim()
+        } else {
+            item.album.cover_medium.trim()
+        };
+        if cover.is_empty() {
+            continue;
+        }
+        if candidate_matches_query(query_tokens, &item.artist.name, &item.title) {
+            return Some(cover.to_string());
+        }
+    }
+    None
+}
+
+/// Fetches album artwork (JPEG/PNG) for a live radio track title (`Artist - Title`) using
+/// zero-API-key public endpoints (iTunes Search API -> Deezer Public API) with a 64-entry RAM cache.
+pub fn fetch_live_track_artwork(raw_title: &str) -> Option<RadioArtwork> {
+    let cache_key = normalize_artwork_track_key(raw_title)?;
+    if let Some(hit) = artwork_cache_get(&cache_key) {
+        return hit;
+    }
+
+    let (artist_opt, title) = split_artist_title(raw_title);
+    let search_term = match &artist_opt {
+        Some(a) => format!("{a} {title}"),
+        None => title.clone(),
+    };
+    let clean_term = clean_radio_browser_text(&search_term);
+    if clean_term.len() < 4 {
+        artwork_cache_put(cache_key, None);
+        return None;
+    }
+    let tokens = artwork_query_tokens(&clean_term);
+    let encoded = url_encode_component(&clean_term);
+    let agent = http_agent();
+
+    // 1. iTunes Search API (fast, reliable, crisp 600x600 JPEG artwork, zero API key)
+    let itunes_url =
+        format!("https://itunes.apple.com/search?term={encoded}&media=music&entity=song&limit=4");
+    let mut found_art = None;
+    if let Ok(resp) = agent.get(&itunes_url).call() {
+        let mut body = String::new();
+        if resp
+            .into_body()
+            .into_reader()
+            .take(256 * 1024)
+            .read_to_string(&mut body)
+            .is_ok()
+        {
+            if let Some(img_url) = parse_itunes_artwork_url(&body, &tokens) {
+                found_art = download_validated_artwork(&agent, &img_url);
+            }
+        }
+    }
+
+    // 2. Fallback: Deezer Public Search API (zero API key)
+    if found_art.is_none() {
+        let deezer_url = format!("https://api.deezer.com/search?q={encoded}&limit=4");
+        if let Ok(resp) = agent.get(&deezer_url).call() {
+            let mut body = String::new();
+            if resp
+                .into_body()
+                .into_reader()
+                .take(256 * 1024)
+                .read_to_string(&mut body)
+                .is_ok()
+            {
+                if let Some(img_url) = parse_deezer_artwork_url(&body, &tokens) {
+                    found_art = download_validated_artwork(&agent, &img_url);
+                }
+            }
+        }
+    }
+
+    artwork_cache_put(cache_key, found_art.clone());
+    found_art
+}
+
+/// Fetches and caches a direct image URL (such as a RadioBrowser station favicon) for UI display.
+pub fn fetch_artwork_url(url: &str) -> Option<RadioArtwork> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    let cache_key = format!("url:{trimmed}");
+    if let Some(hit) = artwork_cache_get(&cache_key) {
+        return hit;
+    }
+    let agent = http_agent();
+    let art = download_validated_artwork(&agent, trimmed);
+    artwork_cache_put(cache_key, art.clone());
+    art
+}
+
+// ============================================================================
+// Online Lyrics Lookup via LRCLIB (lrclib.net, Open-Source, Zero API Key)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedLyrics {
+    pub artist: String,
+    pub title: String,
+    pub plain_lyrics: Option<String>,
+    pub synced_lyrics_lrc: Option<String>,
+    pub instrumental: bool,
+}
+
+impl FetchedLyrics {
+    pub fn best_plain_text(&self) -> Option<String> {
+        if let Some(p) = self.plain_lyrics.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(p.to_string());
+        }
+        let lrc = self.synced_lyrics_lrc.as_deref()?;
+        let lines: Vec<String> = lrc
+            .lines()
+            .map(|line| {
+                let mut rest = line.trim();
+                while let Some(after_open) = rest.strip_prefix('[') {
+                    if let Some((_, after_close)) = after_open.split_once(']') {
+                        rest = after_close.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                rest.to_string()
+            })
+            .collect();
+        let joined = lines.join("\n").trim().to_string();
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLrclibItem {
+    #[serde(default, rename = "artistName")]
+    artist_name: String,
+    #[serde(default, rename = "trackName")]
+    track_name: String,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    instrumental: bool,
+    #[serde(default, rename = "plainLyrics")]
+    plain_lyrics: Option<String>,
+    #[serde(default, rename = "syncedLyrics")]
+    synced_lyrics: Option<String>,
+}
+
+const MAX_LYRICS_CACHE_ENTRIES: usize = 32;
+static LRCLIB_CACHE: Mutex<Option<VecDeque<(String, Option<FetchedLyrics>)>>> = Mutex::new(None);
+
+fn lrclib_cache_get(key: &str) -> Option<Option<FetchedLyrics>> {
+    let guard = LRCLIB_CACHE.lock().ok()?;
+    let queue = guard.as_ref()?;
+    queue.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+fn lrclib_cache_put(key: String, value: Option<FetchedLyrics>) {
+    let Ok(mut guard) = LRCLIB_CACHE.lock() else {
+        return;
+    };
+    let queue = guard.get_or_insert_with(|| VecDeque::with_capacity(MAX_LYRICS_CACHE_ENTRIES));
+    if let Some(pos) = queue.iter().position(|(k, _)| k == &key) {
+        queue.remove(pos);
+    }
+    if queue.len() >= MAX_LYRICS_CACHE_ENTRIES {
+        queue.pop_front();
+    }
+    queue.push_back((key, value));
+}
+
+fn raw_lrclib_to_fetched(item: RawLrclibItem) -> Option<FetchedLyrics> {
+    let plain = item
+        .plain_lyrics
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let synced = item
+        .synced_lyrics
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if !item.instrumental && plain.is_none() && synced.is_none() {
+        return None;
+    }
+    Some(FetchedLyrics {
+        artist: item.artist_name.trim().to_string(),
+        title: item.track_name.trim().to_string(),
+        plain_lyrics: plain,
+        synced_lyrics_lrc: synced,
+        instrumental: item.instrumental,
+    })
+}
+
+fn parse_lrclib_get_json(body: &str) -> Option<FetchedLyrics> {
+    let item: RawLrclibItem = serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
+    raw_lrclib_to_fetched(item)
+}
+
+fn parse_lrclib_search_json(
+    body: &str,
+    query_tokens: &[String],
+    target_duration_secs: Option<u32>,
+) -> Option<FetchedLyrics> {
+    let items: Vec<RawLrclibItem> =
+        serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
+
+    let mut best: Option<(i64, FetchedLyrics)> = None;
+    for item in items {
+        if !candidate_matches_query(query_tokens, &item.artist_name, &item.track_name) {
+            continue;
+        }
+        let dur = item.duration;
+        let Some(fetched) = raw_lrclib_to_fetched(item) else {
+            continue;
+        };
+        let mut score: i64 = 0;
+        if fetched.synced_lyrics_lrc.is_some() {
+            score += 1000;
+        } else if fetched.plain_lyrics.is_some() {
+            score += 500;
+        }
+        if let (Some(want), Some(actual)) = (target_duration_secs, dur) {
+            let diff = (want as f64 - actual).abs();
+            score -= (diff.min(60.0) * 10.0) as i64;
+        }
+        if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, fetched));
+        }
+    }
+    best.map(|(_, f)| f)
+}
+
+/// Fetches synced (`.lrc`) or plain lyrics from open-source LRCLIB (`https://lrclib.net`)
+/// with zero API key and a 32-entry RAM cache.
+pub fn fetch_lrclib_lyrics(
+    artist: Option<&str>,
+    title: &str,
+    duration_secs: Option<u32>,
+) -> Result<Option<FetchedLyrics>, String> {
+    let clean_title = clean_radio_browser_text(title);
+    let clean_artist = artist
+        .map(clean_radio_browser_text)
+        .filter(|s| !s.is_empty());
+    if clean_title.len() < 2 {
+        return Ok(None);
+    }
+
+    let cache_key = format!(
+        "{}|{}",
+        clean_artist.as_deref().unwrap_or("").to_lowercase(),
+        clean_title.to_lowercase()
+    );
+    if let Some(hit) = lrclib_cache_get(&cache_key) {
+        return Ok(hit);
+    }
+
+    let agent = http_agent();
+    let mut result: Option<FetchedLyrics> = None;
+
+    // 1. Exact lookup when both artist and title are available
+    if let Some(art) = clean_artist.as_deref() {
+        let mut url = format!(
+            "https://lrclib.net/api/get?artist_name={}&track_name={}",
+            url_encode_component(art),
+            url_encode_component(&clean_title)
+        );
+        if let Some(d) = duration_secs.filter(|&d| d > 0) {
+            url.push_str(&format!("&duration={d}"));
+        }
+        if let Ok(resp) = agent.get(&url).call() {
+            let mut body = String::new();
+            if resp
+                .into_body()
+                .into_reader()
+                .take(256 * 1024)
+                .read_to_string(&mut body)
+                .is_ok()
+            {
+                result = parse_lrclib_get_json(&body);
+            }
+        }
+    }
+
+    // 2. Fallback: fuzzy search on LRCLIB
+    if result.is_none() {
+        let q = match clean_artist.as_deref() {
+            Some(art) => format!("{art} {clean_title}"),
+            None => clean_title.clone(),
+        };
+        let tokens = artwork_query_tokens(&q);
+        let url = format!("https://lrclib.net/api/search?q={}", url_encode_component(&q));
+        let resp = agent
+            .get(&url)
+            .call()
+            .map_err(|e| format!("LRCLIB lookup failed: {e}"))?;
+        let mut body = String::new();
+        resp.into_body()
+            .into_reader()
+            .take(512 * 1024)
+            .read_to_string(&mut body)
+            .map_err(|e| format!("LRCLIB read failed: {e}"))?;
+        result = parse_lrclib_search_json(&body, &tokens, duration_secs);
+    }
+
+    lrclib_cache_put(cache_key, result.clone());
+    Ok(result)
+}
+
 pub fn tag_recorded_mp3(
     path: &Path,
     station_name: &str,
     station_genre: Option<&str>,
     track_title: Option<&str>,
+    artwork: Option<&RadioArtwork>,
 ) -> Result<(), String> {
     let mut tag = Tag::new(TagType::Id3v2);
     if let Some(raw_title) = track_title.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3130,6 +3750,20 @@ pub fn tag_recorded_mp3(
         });
     }
     tag.set_comment("Recorded with NanoAmp".to_string());
+    if let Some(art) = artwork {
+        if !art.bytes.is_empty() {
+            let mime = if art.mime_is_png {
+                MimeType::Png
+            } else {
+                MimeType::Jpeg
+            };
+            let pic = Picture::unchecked(art.bytes.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(mime)
+                .build();
+            tag.push_picture(pic);
+        }
+    }
     tag.save_to_path(path, WriteOptions::default())
         .map_err(|e| e.to_string())
 }
@@ -3258,6 +3892,7 @@ impl BufferedStreamReader {
         recorder: Option<Arc<Mutex<RadioRecorder>>>,
         feed_id: u64,
         stream_ext: &'static str,
+        finish_recorder_on_eof: bool,
     ) -> Self {
         let state = Arc::new((
             Mutex::new(BufferState {
@@ -3341,9 +3976,11 @@ impl BufferedStreamReader {
                     }
                 }
             }
-            if let Some(rec_arc) = &recorder {
-                if let Ok(mut rec) = rec_arc.lock() {
-                    rec.finish_feed(feed_id);
+            if finish_recorder_on_eof {
+                if let Some(rec_arc) = &recorder {
+                    if let Ok(mut rec) = rec_arc.lock() {
+                        rec.finish_feed(feed_id);
+                    }
                 }
             }
             let (lock, cvar) = &*state_bg;
@@ -3415,7 +4052,59 @@ pub struct SymphoniaStreamSource {
     channels: u16,
     samples: Vec<f32>,
     sample_pos: usize,
+    info: Arc<Mutex<LiveStreamInfo>>,
     stop_flag: Arc<AtomicBool>,
+}
+
+/// Extracts live track metadata (e.g. Vorbis Comments on chained Ogg-FLAC / Ogg-Vorbis streams)
+/// from Symphonia's container metadata queue and updates `LiveStreamInfo::now_playing`.
+fn sync_container_metadata(format: &mut dyn FormatReader, info: &Arc<Mutex<LiveStreamInfo>>) {
+    let mut meta_log = format.metadata();
+    let mut artist: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut saw_rev = false;
+
+    while let Some(rev) = meta_log.pop() {
+        saw_rev = true;
+        for tag in rev.tags() {
+            let val = tag.value.to_string();
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match tag.std_key {
+                Some(StandardTagKey::Artist) | Some(StandardTagKey::AlbumArtist) => {
+                    artist = Some(trimmed.to_string());
+                }
+                Some(StandardTagKey::TrackTitle) => {
+                    title = Some(trimmed.to_string());
+                }
+                _ => {
+                    let k = tag.key.to_ascii_uppercase();
+                    if k == "ARTIST" {
+                        artist = Some(trimmed.to_string());
+                    } else if k == "TITLE" {
+                        title = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_rev {
+        return;
+    }
+    let combined = match (artist, title) {
+        (Some(a), Some(t)) => Some(format!("{a} - {t}")),
+        (None, Some(t)) => Some(t),
+        (Some(a), None) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(np) = combined {
+        if let Ok(mut guard) = info.lock() {
+            guard.now_playing = Some(np);
+        }
+    }
 }
 
 /// Connects to an Internet radio URL (MP3/AAC/OGG/FLAC/PLS/M3U/HLS) and returns a live `rodio::Source`.
@@ -3426,7 +4115,7 @@ pub fn open_live_stream_source(
     stop_flag: Arc<AtomicBool>,
     recorder: Option<Arc<Mutex<RadioRecorder>>>,
 ) -> Result<SymphoniaStreamSource, String> {
-    open_live_stream_source_with_feed(url, info, stop_flag, recorder, 0)
+    open_live_stream_source_with_feed(url, info, stop_flag, recorder, 0, true)
 }
 
 fn open_live_stream_source_with_feed(
@@ -3435,6 +4124,7 @@ fn open_live_stream_source_with_feed(
     stop_flag: Arc<AtomicBool>,
     recorder: Option<Arc<Mutex<RadioRecorder>>>,
     feed_id: u64,
+    finish_recorder_on_eof: bool,
 ) -> Result<SymphoniaStreamSource, String> {
     let opened = open_http_or_icy_stream(url, &info, &stop_flag, 0)?;
     let stream_ext = infer_stream_extension(&opened.content_type, &opened.final_url);
@@ -3445,6 +4135,7 @@ fn open_live_stream_source_with_feed(
         recorder,
         feed_id,
         stream_ext,
+        finish_recorder_on_eof,
     );
 
     if stop_flag.load(Ordering::Acquire) {
@@ -3474,7 +4165,8 @@ fn open_live_stream_source_with_feed(
         )
         .map_err(|e| format!("Unsupported or unreachable audio stream: {e}"))?;
 
-    let format = probed.format;
+    let mut format = probed.format;
+    sync_container_metadata(format.as_mut(), &info);
     let track = format
         .tracks()
         .iter()
@@ -3521,6 +4213,7 @@ fn open_live_stream_source_with_feed(
         channels,
         samples: Vec::new(),
         sample_pos: 0,
+        info,
         stop_flag,
     })
 }
@@ -3535,7 +4228,26 @@ impl SymphoniaStreamSource {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
                 Err(SymphError::ResetRequired) => {
-                    self.decoder.reset();
+                    // Chained Ogg-FLAC / Ogg-Vorbis song transition: refresh container Vorbis
+                    // comments for live Now Playing and re-initialize decoder for the new bitstream.
+                    sync_container_metadata(self.format.as_mut(), &self.info);
+                    if let Some(new_track) = self
+                        .format
+                        .tracks()
+                        .iter()
+                        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                    {
+                        self.track_id = new_track.id;
+                        if let Ok(new_dec) = symphonia::default::get_codecs()
+                            .make(&new_track.codec_params, &DecoderOptions::default())
+                        {
+                            self.decoder = new_dec;
+                        } else {
+                            self.decoder.reset();
+                        }
+                    } else {
+                        self.decoder.reset();
+                    }
                     continue;
                 }
                 Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -3626,7 +4338,259 @@ struct PcmRingState {
     last_consumed_at: Option<Instant>,
 }
 
-/// Decoupled live Internet radio producer.
+// ============================================================================
+// Non-ICY Server Now-Playing Fallbacks (Icecast status-json.xsl & AzuraCast)
+// ============================================================================
+
+fn extract_origin_and_path(stream_url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = if let Some(r) = stream_url.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = stream_url.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return None;
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{}", p.split('?').next().unwrap_or(p))),
+        None => (rest, "/".to_string()),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((format!("{scheme}{host}"), path))
+}
+
+fn parse_icecast_status_json(body: &str, mount_path: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
+    let source = val.get("icestats")?.get("source")?;
+    let candidates: Vec<&serde_json::Value> = if let Some(arr) = source.as_array() {
+        arr.iter().collect()
+    } else if source.is_object() {
+        vec![source]
+    } else {
+        return None;
+    };
+
+    let want = mount_path.trim_end_matches('/');
+    let matched = candidates
+        .iter()
+        .copied()
+        .find(|s| {
+            s.get("listenurl")
+                .and_then(|v| v.as_str())
+                .map(|lu| {
+                    !want.is_empty()
+                        && want != "/"
+                        && lu.trim_end_matches('/').ends_with(want)
+                })
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            if candidates.len() == 1 {
+                Some(candidates[0])
+            } else {
+                None
+            }
+        })?;
+
+    let title = matched
+        .get("title")
+        .or_else(|| matched.get("yp_currently_playing"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let artist = matched
+        .get("artist")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match artist {
+        Some(a) if !title.to_lowercase().contains(&a.to_lowercase()) => {
+            Some(format!("{a} - {title}"))
+        }
+        _ => Some(title.to_string()),
+    }
+}
+
+fn parse_azuracast_nowplaying_json(body: &str, stream_url: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()?;
+    let arr = val.as_array()?;
+    let lower_url = stream_url.to_ascii_lowercase();
+    let matched = arr
+        .iter()
+        .find(|item| {
+            let listen = item
+                .pointer("/station/listen_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let short = item
+                .pointer("/station/shortcode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            (!listen.is_empty() && (lower_url == listen || lower_url.contains(&listen)))
+                || (!short.is_empty() && lower_url.contains(&format!("/{short}/")))
+        })
+        .or_else(|| if arr.len() == 1 { arr.first() } else { None })?;
+
+    if let Some(text) = matched
+        .pointer("/now_playing/song/text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(text.to_string());
+    }
+    let artist = matched
+        .pointer("/now_playing/song/artist")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = matched
+        .pointer("/now_playing/song/title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    match artist {
+        Some(a) => Some(format!("{a} - {title}")),
+        None => Some(title.to_string()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FallbackMetaEndpoint {
+    Icecast,
+    AzuraCast,
+}
+
+fn spawn_non_icy_metadata_poller(
+    stream_url: String,
+    info: Arc<Mutex<LiveStreamInfo>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let Some((origin, mount_path)) = extract_origin_and_path(&stream_url) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        // Give inline ICY / Ogg Vorbis metadata 6 seconds first; only probe server JSON APIs
+        // when the stream provides no inline Now Playing tags.
+        for _ in 0..60 {
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if info
+            .lock()
+            .ok()
+            .and_then(|g| g.now_playing.clone())
+            .is_some()
+        {
+            return;
+        }
+
+        let agent = http_agent();
+        let mut active_endpoint: Option<FallbackMetaEndpoint> = None;
+
+        // One-time discovery: probe Icecast status-json.xsl, then AzuraCast /api/nowplaying.
+        let icecast_url = format!("{origin}/status-json.xsl");
+        if let Ok(resp) = agent.get(&icecast_url).call() {
+            let mut body = String::new();
+            if resp
+                .into_body()
+                .into_reader()
+                .take(256 * 1024)
+                .read_to_string(&mut body)
+                .is_ok()
+            {
+                if let Some(np) = parse_icecast_status_json(&body, &mount_path) {
+                    if let Ok(mut g) = info.lock() {
+                        g.now_playing = Some(np);
+                    }
+                    active_endpoint = Some(FallbackMetaEndpoint::Icecast);
+                }
+            }
+        }
+        if active_endpoint.is_none() && !stop_flag.load(Ordering::Acquire) {
+            let azura_url = format!("{origin}/api/nowplaying");
+            if let Ok(resp) = agent.get(&azura_url).call() {
+                let mut body = String::new();
+                if resp
+                    .into_body()
+                    .into_reader()
+                    .take(256 * 1024)
+                    .read_to_string(&mut body)
+                    .is_ok()
+                {
+                    if let Some(np) = parse_azuracast_nowplaying_json(&body, &stream_url) {
+                        if let Ok(mut g) = info.lock() {
+                            g.now_playing = Some(np);
+                        }
+                        active_endpoint = Some(FallbackMetaEndpoint::AzuraCast);
+                    }
+                }
+            }
+        }
+
+        let Some(kind) = active_endpoint else {
+            return;
+        };
+
+        while !stop_flag.load(Ordering::Acquire) {
+            for _ in 0..150 {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let (ep_url, parsed) = match kind {
+                FallbackMetaEndpoint::Icecast => (icecast_url.as_str(), true),
+                FallbackMetaEndpoint::AzuraCast => {
+                    let az = format!("{origin}/api/nowplaying");
+                    if let Ok(resp) = agent.get(&az).call() {
+                        let mut body = String::new();
+                        if resp
+                            .into_body()
+                            .into_reader()
+                            .take(256 * 1024)
+                            .read_to_string(&mut body)
+                            .is_ok()
+                        {
+                            if let Some(np) = parse_azuracast_nowplaying_json(&body, &stream_url) {
+                                if let Ok(mut g) = info.lock() {
+                                    g.now_playing = Some(np);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            if parsed {
+                if let Ok(resp) = agent.get(ep_url).call() {
+                    let mut body = String::new();
+                    if resp
+                        .into_body()
+                        .into_reader()
+                        .take(256 * 1024)
+                        .read_to_string(&mut body)
+                        .is_ok()
+                    {
+                        if let Some(np) = parse_icecast_status_json(&body, &mount_path) {
+                            if let Ok(mut g) = info.lock() {
+                                g.now_playing = Some(np);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Decoupled live Internet radio producer with transparent Auto-Reconnect.
 ///
 /// Runs the HTTP/ICY/HLS connection, lossless `RadioRecorder`, and Symphonia PCM decoder
 /// completely independently of the OS audio output device. Switching audio output devices
@@ -3637,6 +4601,7 @@ pub struct LiveRadioFeed {
     pcm: Arc<(Mutex<PcmRingState>, Condvar)>,
     info: Arc<Mutex<LiveStreamInfo>>,
     stop_flag: Arc<AtomicBool>,
+    active_attempt_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl LiveRadioFeed {
@@ -3659,22 +4624,40 @@ impl LiveRadioFeed {
             Condvar::new(),
         ));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let active_attempt_stop: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
         let pcm_bg = Arc::clone(&pcm);
         let info_bg = Arc::clone(&info);
         let stop_bg = Arc::clone(&stop_flag);
+        let attempt_slot = Arc::clone(&active_attempt_stop);
+
+        spawn_non_icy_metadata_poller(url.clone(), Arc::clone(&info), Arc::clone(&stop_flag));
+
         std::thread::spawn(move || {
+            let make_attempt_stop = || -> Arc<AtomicBool> {
+                let s = Arc::new(AtomicBool::new(stop_bg.load(Ordering::Acquire)));
+                if let Ok(mut slot) = attempt_slot.lock() {
+                    *slot = Some(Arc::clone(&s));
+                }
+                s
+            };
+
+            let first_stop = make_attempt_stop();
             let mut src = match open_live_stream_source_with_feed(
                 &url,
                 Arc::clone(&info_bg),
-                Arc::clone(&stop_bg),
-                Some(recorder),
+                first_stop,
+                Some(Arc::clone(&recorder)),
                 feed_id,
+                false,
             ) {
                 Ok(s) => s,
                 Err(e) => {
                     if let Ok(mut g) = info_bg.lock() {
                         g.buffering = false;
+                    }
+                    if let Ok(mut rec) = recorder.lock() {
+                        rec.finish_feed(feed_id);
                     }
                     let (lock, cvar) = &*pcm_bg;
                     if let Ok(mut g) = lock.lock() {
@@ -3690,21 +4673,16 @@ impl LiveRadioFeed {
 
             let sr = src.sample_rate().get().max(8000);
             let ch = src.channels().get().max(1);
-            // Prebuffer ~1.0 s of decoded PCM before starting playback, pace decoding at a
-            // 3.0 s high-water mark while an output device is actively consuming (so we NEVER
-            // prematurely drain and discard BufferedStreamReader / HLS segments!), and fall back
-            // to a rolling 5.0 s drop-oldest ring only when output is paused or detached so
-            // HTTP & RadioRecorder never stall.
             let prebuffer_samples = (sr as usize) * (ch as usize);
             let target_ring_samples = (sr as usize) * (ch as usize) * 3;
             let max_ring_samples = (sr as usize) * (ch as usize) * 5;
             let prebuffer_deadline = Instant::now() + Duration::from_secs(3);
             let mut marked_ready = false;
+            let mut connected_at = Instant::now();
+            let mut reconnect_attempts: usize = 0;
+            const RECONNECT_BACKOFF_SECS: &[u64] = &[1, 2, 4, 6, 8, 10];
 
             while !stop_bg.load(Ordering::Acquire) {
-                // Real-time backpressure when the audio consumer is active: wait until the PCM
-                // ring dips below 3.0 s before decoding more packets, keeping compressed bursts
-                // and HLS segments intact inside BufferedStreamReader (512 KB).
                 if marked_ready {
                     let (lock, cvar) = &*pcm_bg;
                     let mut g = lock.lock().unwrap();
@@ -3725,7 +4703,50 @@ impl LiveRadioFeed {
                 }
 
                 if !src.decode_next_packet() {
-                    break;
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Transparent Auto-Reconnect on mid-stream disconnect/timeout:
+                    if connected_at.elapsed() >= Duration::from_secs(15) {
+                        reconnect_attempts = 0;
+                    }
+                    let mut reconnected = false;
+                    while reconnect_attempts < RECONNECT_BACKOFF_SECS.len()
+                        && !stop_bg.load(Ordering::Acquire)
+                    {
+                        let delay_secs = RECONNECT_BACKOFF_SECS[reconnect_attempts];
+                        reconnect_attempts += 1;
+                        if let Ok(mut g) = info_bg.lock() {
+                            g.buffering = true;
+                        }
+                        for _ in 0..(delay_secs * 20) {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let next_stop = make_attempt_stop();
+                        if let Ok(new_src) = open_live_stream_source_with_feed(
+                            &url,
+                            Arc::clone(&info_bg),
+                            next_stop,
+                            Some(Arc::clone(&recorder)),
+                            feed_id,
+                            false,
+                        ) {
+                            src = new_src;
+                            connected_at = Instant::now();
+                            reconnected = true;
+                            break;
+                        }
+                    }
+                    if !reconnected {
+                        break;
+                    }
+                    continue;
                 }
                 if src.samples.is_empty() {
                     continue;
@@ -3754,6 +4775,9 @@ impl LiveRadioFeed {
                 }
             }
 
+            if let Ok(mut rec) = recorder.lock() {
+                rec.finish_feed(feed_id);
+            }
             if let Ok(mut g) = info_bg.lock() {
                 g.buffering = false;
             }
@@ -3771,11 +4795,17 @@ impl LiveRadioFeed {
             pcm,
             info,
             stop_flag,
+            active_attempt_stop,
         })
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        if let Ok(slot) = self.active_attempt_stop.lock() {
+            if let Some(attempt) = slot.as_ref() {
+                attempt.store(true, Ordering::Release);
+            }
+        }
         let (_, cvar) = &*self.pcm;
         cvar.notify_all();
     }
@@ -4026,6 +5056,7 @@ mod tests {
             mode: RadioRecordMode::ByTrack,
             max_mins: 0,
             split_mode: RadioSplitMode::DelaySecs(0),
+            embed_artwork: false,
         });
         rec.on_audio_bytes(
             &fake_mp3,
@@ -4106,6 +5137,7 @@ mod tests {
             mode: RadioRecordMode::ByTrack,
             max_mins: 0,
             split_mode: RadioSplitMode::DelaySecs(2),
+            embed_artwork: false,
         });
 
         // 1s of Song One
@@ -4265,6 +5297,7 @@ mod tests {
             mode: RadioRecordMode::ByTrack,
             max_mins: 0,
             split_mode: RadioSplitMode::Auto,
+            embed_artwork: false,
         });
 
         // Feed 25 s of Song One: newest ~20 s remain in rolling pre-buffer, ~5 s spill to disk.
@@ -4338,6 +5371,7 @@ mod tests {
             pcm: Arc::clone(&pcm),
             info: Arc::new(Mutex::new(LiveStreamInfo::default())),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            active_attempt_stop: Arc::new(Mutex::new(None)),
         };
 
         // First output device consumes 2 samples, then detaches (simulating OUT device switch)
@@ -4389,6 +5423,7 @@ mod tests {
             mode: RadioRecordMode::ByTrack,
             max_mins: 0,
             split_mode: RadioSplitMode::DelaySecs(0),
+            embed_artwork: false,
         });
 
         // Feed 1 (Radio A): Song One playing
@@ -4528,6 +5563,196 @@ mod tests {
         let flac = parse_radio_browser_stations_json(sample_json, RadioBrowserQuality::Flac).unwrap();
         assert_eq!(flac.len(), 1);
         assert_eq!(flac[0].stationuuid, "u1");
+    }
+
+    #[test]
+    fn artwork_parsers_validate_candidates_and_embed_apic_into_mp3() {
+        assert!(normalize_artwork_track_key("https://radio.example.com").is_none());
+        assert!(normalize_artwork_track_key("Commercial Break").is_none());
+        assert_eq!(
+            normalize_artwork_track_key("  Daft Punk - Get Lucky  ").as_deref(),
+            Some("track:daft punk - get lucky")
+        );
+
+        let tokens = artwork_query_tokens("Daft Punk Get Lucky");
+        let itunes_json = r#"{
+            "results": [
+                {
+                    "artistName": "Unrelated Artist",
+                    "trackName": "Wrong Song",
+                    "artworkUrl100": "https://img.example/wrong/100x100bb.jpg"
+                },
+                {
+                    "artistName": "Daft Punk",
+                    "trackName": "Get Lucky (feat. Pharrell Williams)",
+                    "artworkUrl100": "https://img.example/daft/100x100bb.jpg"
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_itunes_artwork_url(itunes_json, &tokens).as_deref(),
+            Some("https://img.example/daft/600x600bb.jpg")
+        );
+
+        let deezer_json = r#"{
+            "data": [
+                {
+                    "title": "Get Lucky",
+                    "artist": { "name": "Daft Punk" },
+                    "album": { "cover_big": "https://cdn.deezer.example/cover500.jpg" }
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_deezer_artwork_url(deezer_json, &tokens).as_deref(),
+            Some("https://cdn.deezer.example/cover500.jpg")
+        );
+
+        // Validate JPEG/PNG magic headers
+        assert_eq!(detect_image_mime_is_png(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(false));
+        assert_eq!(
+            detect_image_mime_is_png(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some(true)
+        );
+        assert_eq!(detect_image_mime_is_png(b"<html>404</html>"), None);
+
+        // Verify real APIC ID3v2 cover embedding and lofty readback on an MP3 file
+        let tmp = std::env::temp_dir().join(format!(
+            "nanoamp_apic_test_{}.mp3",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut fake_mp3 = Vec::with_capacity(417 * 4);
+        for _ in 0..4 {
+            fake_mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            fake_mp3.extend_from_slice(&[0u8; 413]);
+        }
+        std::fs::write(&tmp, &fake_mp3).unwrap();
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 1];
+        let art = RadioArtwork {
+            bytes: png_bytes.clone(),
+            mime_is_png: true,
+        };
+        tag_recorded_mp3(
+            &tmp,
+            "SomaFM",
+            Some("Electronic"),
+            Some("Daft Punk - Get Lucky"),
+            Some(&art),
+        )
+        .expect("tag_recorded_mp3 with APIC failed");
+
+        let tagged = lofty::probe::Probe::open(&tmp)
+            .unwrap()
+            .read()
+            .expect("Failed to read back tagged MP3");
+        let tag = lofty::prelude::TaggedFileExt::primary_tag(&tagged).expect("Missing ID3v2 tag");
+        assert_eq!(tag.artist().as_deref(), Some("Daft Punk"));
+        assert_eq!(tag.title().as_deref(), Some("Get Lucky"));
+        assert_eq!(tag.pictures().len(), 1, "Expected 1 embedded APIC cover picture");
+        assert_eq!(tag.pictures()[0].pic_type(), PictureType::CoverFront);
+        assert_eq!(tag.pictures()[0].mime_type(), Some(&MimeType::Png));
+        assert_eq!(tag.pictures()[0].data(), png_bytes.as_slice());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn lrclib_parsers_prefer_synced_lyrics_and_strip_lrc_timestamps() {
+        let search_json = r#"[
+            {
+                "artistName": "Daft Punk",
+                "trackName": "Get Lucky",
+                "duration": 248.0,
+                "instrumental": false,
+                "plainLyrics": "Like the legend of the phoenix",
+                "syncedLyrics": null
+            },
+            {
+                "artistName": "Daft Punk",
+                "trackName": "Get Lucky (Radio Edit)",
+                "duration": 248.0,
+                "instrumental": false,
+                "plainLyrics": null,
+                "syncedLyrics": "[00:12.50] Like the legend of the phoenix\n[00:16.00] All ends with beginnings"
+            }
+        ]"#;
+        let tokens = artwork_query_tokens("Daft Punk Get Lucky");
+        let picked = parse_lrclib_search_json(search_json, &tokens, Some(248))
+            .expect("Should pick best matching LRCLIB result");
+        assert!(picked.synced_lyrics_lrc.is_some());
+        assert_eq!(
+            picked.best_plain_text().as_deref(),
+            Some("Like the legend of the phoenix\nAll ends with beginnings")
+        );
+
+        let get_json = r#"{
+            "artistName": "Boards of Canada",
+            "trackName": "Roygbiv",
+            "instrumental": true,
+            "plainLyrics": null,
+            "syncedLyrics": null
+        }"#;
+        let inst = parse_lrclib_get_json(get_json).expect("Should parse instrumental track");
+        assert!(inst.instrumental);
+        assert!(inst.best_plain_text().is_none());
+    }
+
+    #[test]
+    fn fallback_metadata_parsers_and_proxy_validation_work_offline() {
+        assert_eq!(validate_proxy_url("   ").unwrap(), None);
+        assert_eq!(
+            validate_proxy_url("http://127.0.0.1:8080").unwrap().as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert!(validate_proxy_url("ftp://bad.proxy:21").is_err());
+
+        let icecast_json = r#"{
+            "icestats": {
+                "source": [
+                    {
+                        "listenurl": "http://ice.example:8000/other",
+                        "title": "Other Song"
+                    },
+                    {
+                        "listenurl": "http://ice.example:8000/flac",
+                        "artist": "Miles Davis",
+                        "title": "So What"
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            parse_icecast_status_json(icecast_json, "/flac").as_deref(),
+            Some("Miles Davis - So What")
+        );
+
+        let azura_json = r#"[
+            {
+                "station": {
+                    "shortcode": "coderadio",
+                    "listen_url": "https://coderadio.example/listen/coderadio/radio.mp3"
+                },
+                "now_playing": {
+                    "song": {
+                        "artist": "Lofi Girl",
+                        "title": "Midnight Coding",
+                        "text": "Lofi Girl - Midnight Coding"
+                    }
+                }
+            }
+        ]"#;
+        assert_eq!(
+            parse_azuracast_nowplaying_json(
+                azura_json,
+                "https://coderadio.example/listen/coderadio/radio.mp3"
+            )
+            .as_deref(),
+            Some("Lofi Girl - Midnight Coding")
+        );
     }
 
     #[test]

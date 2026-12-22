@@ -33,6 +33,7 @@ This document captures the architecture, design constraints, coding conventions,
   ```
 - **Git author**: Always commit with `Matteo Baccan <matteo.baccan@gmail.com>`.
 - **Push discipline**: Never `git push` unless explicitly requested by the user.
+- **Post-release check**: After every release, always check open Pull Requests (`gh pr list --state open`) and open Issues (`gh issue list --state open`) and review them with the user.
 - **Renovate**: `renovate.json` groups `egui` and `eframe`. Keep `egui` re-exported through `eframe::egui` (do not add a duplicate `egui` dependency in `Cargo.toml`) so versions never drift apart.
 
 ---
