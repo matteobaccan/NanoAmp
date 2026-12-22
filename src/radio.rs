@@ -34,6 +34,40 @@ use symphonia::core::probe::Hint;
 pub const RECOMMENDED_REPO_URL: &str = "https://github.com/deroverda/recommended-radio-streams";
 pub const RECOMMENDED_RAW_BASE: &str =
     "https://raw.githubusercontent.com/deroverda/recommended-radio-streams/main/playlists/";
+pub const RADIO_BROWSER_HOME_URL: &str = "https://www.radio-browser.info/";
+pub const RADIO_BROWSER_SERVERS_URL: &str = "https://all.api.radio-browser.info/json/servers";
+
+const RADIO_BROWSER_FALLBACK_HOSTS: &[&str] = &[
+    "de1.api.radio-browser.info",
+    "fi1.api.radio-browser.info",
+    "at1.api.radio-browser.info",
+    "de2.api.radio-browser.info",
+];
+
+/// Popular ISO-3166-1 alpha-2 country filters for the RadioBrowser Online search dropdown.
+pub const RADIO_BROWSER_COUNTRIES: &[(&str, &str)] = &[
+    ("IT", "Italy (IT)"),
+    ("US", "United States (US)"),
+    ("GB", "United Kingdom (GB)"),
+    ("DE", "Germany (DE)"),
+    ("FR", "France (FR)"),
+    ("ES", "Spain (ES)"),
+    ("PT", "Portugal (PT)"),
+    ("BR", "Brazil (BR)"),
+    ("NL", "Netherlands (NL)"),
+    ("PL", "Poland (PL)"),
+    ("TR", "Turkey (TR)"),
+    ("RU", "Russia (RU)"),
+    ("CH", "Switzerland (CH)"),
+    ("AT", "Austria (AT)"),
+    ("BE", "Belgium (BE)"),
+    ("CA", "Canada (CA)"),
+    ("AU", "Australia (AU)"),
+    ("JP", "Japan (JP)"),
+    ("SE", "Sweden (SE)"),
+    ("MX", "Mexico (MX)"),
+    ("AR", "Argentina (AR)"),
+];
 
 const EMBEDDED_DIRECTORY_M3U_DEFLATE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/recommended-radio-streams.m3u.deflate"));
@@ -224,6 +258,432 @@ pub fn fetch_recommended_directory() -> Result<Vec<RadioStation>, String> {
 
     save_cached_directory(&combined);
     Ok(combined)
+}
+
+// ============================================================================
+// RadioBrowser API Online Search (50,000+ community stations, zero API key)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioBrowserQuality {
+    All,
+    Hq192,
+    Flac,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioBrowserOrder {
+    Clicks,
+    Votes,
+    Bitrate,
+}
+
+impl RadioBrowserOrder {
+    fn api_param(self) -> &'static str {
+        match self {
+            RadioBrowserOrder::Clicks => "clickcount",
+            RadioBrowserOrder::Votes => "votes",
+            RadioBrowserOrder::Bitrate => "bitrate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioBrowserQuery {
+    pub query: String,
+    pub country_code: Option<String>,
+    pub quality: RadioBrowserQuality,
+    pub order: RadioBrowserOrder,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioBrowserStation {
+    pub stationuuid: String,
+    pub name: String,
+    pub url: String,
+    pub homepage: Option<String>,
+    pub country_code: String,
+    pub tags: String,
+    pub codec: String,
+    pub bitrate: u32,
+    pub votes: i64,
+    pub clickcount: i64,
+}
+
+impl RadioBrowserStation {
+    pub fn is_flac(&self) -> bool {
+        self.codec.to_ascii_uppercase().contains("FLAC")
+    }
+
+    pub fn quality_badge(&self) -> String {
+        let codec = self.codec.trim().to_ascii_uppercase();
+        if codec.contains("FLAC") {
+            if self.bitrate > 0 {
+                format!("FLAC {}k", self.bitrate)
+            } else {
+                "FLAC".to_string()
+            }
+        } else if !codec.is_empty() && self.bitrate > 0 {
+            format!("{codec} {}k", self.bitrate)
+        } else if !codec.is_empty() {
+            codec
+        } else if self.bitrate > 0 {
+            format!("{}k", self.bitrate)
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn to_radio_station(&self) -> RadioStation {
+        let genre = self
+            .tags
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let genre = if genre.is_empty() {
+            if !self.country_code.is_empty() {
+                format!("RadioBrowser ({})", self.country_code)
+            } else {
+                "RadioBrowser".to_string()
+            }
+        } else {
+            genre
+        };
+        RadioStation {
+            name: self.name.clone(),
+            url: self.url.clone(),
+            genre,
+            homepage: self.homepage.clone(),
+            custom: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRadioBrowserServer {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRadioBrowserStation {
+    #[serde(default)]
+    stationuuid: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    url_resolved: String,
+    #[serde(default)]
+    homepage: String,
+    #[serde(default)]
+    countrycode: String,
+    #[serde(default)]
+    tags: String,
+    #[serde(default)]
+    codec: String,
+    #[serde(default)]
+    bitrate: i64,
+    #[serde(default)]
+    votes: i64,
+    #[serde(default)]
+    clickcount: i64,
+    #[serde(default)]
+    lastcheckok: Option<i32>,
+}
+
+static RADIO_BROWSER_ACTIVE_HOST: Mutex<Option<String>> = Mutex::new(None);
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn clean_radio_browser_text(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_radio_browser_search_path(q: &RadioBrowserQuery, search_as_tag: bool) -> String {
+    let effective_limit = match q.quality {
+        RadioBrowserQuality::Hq192 => q.limit.clamp(10, 200).max(160),
+        _ => q.limit.clamp(10, 200),
+    };
+    let mut path = format!(
+        "/json/stations/search?hidebroken=true&order={}&reverse=true&limit={effective_limit}",
+        q.order.api_param()
+    );
+    let trimmed = q.query.trim();
+    if !trimmed.is_empty() {
+        if let Some(tag_only) = trimmed.strip_prefix('#') {
+            let t = tag_only.trim();
+            if !t.is_empty() {
+                path.push_str("&tag=");
+                path.push_str(&url_encode_component(&t.to_lowercase()));
+            }
+        } else if search_as_tag {
+            path.push_str("&tag=");
+            path.push_str(&url_encode_component(&trimmed.to_lowercase()));
+        } else {
+            path.push_str("&name=");
+            path.push_str(&url_encode_component(trimmed));
+        }
+    }
+    if let Some(cc) = q.country_code.as_deref().map(str::trim).filter(|c| c.len() == 2) {
+        path.push_str("&countrycode=");
+        path.push_str(&url_encode_component(&cc.to_ascii_uppercase()));
+    }
+    if q.quality == RadioBrowserQuality::Flac {
+        path.push_str("&codec=FLAC");
+    }
+    path
+}
+
+pub fn parse_radio_browser_stations_json(
+    body: &str,
+    quality: RadioBrowserQuality,
+) -> Result<Vec<RadioBrowserStation>, String> {
+    let raw: Vec<RawRadioBrowserStation> = serde_json::from_str(body.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Invalid RadioBrowser JSON: {e}"))?;
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    for item in raw {
+        if item.lastcheckok == Some(0) {
+            continue;
+        }
+        let chosen_url = if !item.url_resolved.trim().is_empty() {
+            item.url_resolved.trim()
+        } else {
+            item.url.trim()
+        };
+        if !(chosen_url.starts_with("http://") || chosen_url.starts_with("https://")) {
+            continue;
+        }
+        let name = clean_radio_browser_text(&item.name);
+        if name.is_empty() {
+            continue;
+        }
+        let codec = item.codec.trim().to_ascii_uppercase();
+        let bitrate = item.bitrate.max(0).min(u32::MAX as i64) as u32;
+        let is_flac = codec.contains("FLAC");
+
+        match quality {
+            RadioBrowserQuality::All => {}
+            RadioBrowserQuality::Hq192 => {
+                if !is_flac && bitrate < 192 {
+                    continue;
+                }
+            }
+            RadioBrowserQuality::Flac => {
+                if !is_flac {
+                    continue;
+                }
+            }
+        }
+
+        if !seen_urls.insert(chosen_url.to_string()) {
+            continue;
+        }
+
+        let hp = item.homepage.trim();
+        let homepage = if hp.starts_with("http://") || hp.starts_with("https://") {
+            Some(hp.to_string())
+        } else {
+            None
+        };
+
+        let tags = item
+            .tags
+            .split(',')
+            .map(clean_radio_browser_text)
+            .filter(|t| !t.is_empty())
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        out.push(RadioBrowserStation {
+            stationuuid: item.stationuuid.trim().to_string(),
+            name,
+            url: chosen_url.to_string(),
+            homepage,
+            country_code: item.countrycode.trim().to_ascii_uppercase(),
+            tags,
+            codec,
+            bitrate,
+            votes: item.votes,
+            clickcount: item.clickcount,
+        });
+    }
+
+    Ok(out)
+}
+
+fn discover_radio_browser_hosts(agent: &ureq::Agent) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Ok(guard) = RADIO_BROWSER_ACTIVE_HOST.lock() {
+        if let Some(cached) = guard.as_ref() {
+            hosts.push(cached.clone());
+        }
+    }
+
+    if let Ok(resp) = agent.get(RADIO_BROWSER_SERVERS_URL).call() {
+        let mut body = String::new();
+        if resp
+            .into_body()
+            .into_reader()
+            .take(128 * 1024)
+            .read_to_string(&mut body)
+            .is_ok()
+        {
+            if let Ok(servers) = serde_json::from_str::<Vec<RawRadioBrowserServer>>(&body) {
+                let mut discovered: Vec<String> = servers
+                    .into_iter()
+                    .map(|s| s.name.trim().to_string())
+                    .filter(|n| !n.is_empty() && n.ends_with(".radio-browser.info"))
+                    .collect();
+                discovered.sort();
+                discovered.dedup();
+                if !discovered.is_empty() {
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() as usize)
+                        .unwrap_or(0);
+                    let rot = seed % discovered.len();
+                    discovered.rotate_left(rot);
+                    for h in discovered {
+                        if !hosts.contains(&h) {
+                            hosts.push(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for &fb in RADIO_BROWSER_FALLBACK_HOSTS {
+        if !hosts.iter().any(|h| h == fb) {
+            hosts.push(fb.to_string());
+        }
+    }
+    hosts
+}
+
+fn fetch_radio_browser_path(
+    agent: &ureq::Agent,
+    hosts: &[String],
+    path: &str,
+) -> Result<(String, String), String> {
+    let mut last_err = String::from("No RadioBrowser mirror available");
+    for host in hosts {
+        let url = format!("https://{host}{path}");
+        match agent.get(&url).call() {
+            Ok(resp) => {
+                let mut body = String::new();
+                if resp
+                    .into_body()
+                    .into_reader()
+                    .take(2 * 1024 * 1024)
+                    .read_to_string(&mut body)
+                    .is_ok()
+                {
+                    if let Ok(mut guard) = RADIO_BROWSER_ACTIVE_HOST.lock() {
+                        *guard = Some(host.clone());
+                    }
+                    return Ok((host.clone(), body));
+                }
+            }
+            Err(e) => {
+                last_err = format!("RadioBrowser error ({host}): {e}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Queries the community RadioBrowser API (50,000+ stations, zero API key) with
+/// automatic mirror discovery, broken-station filtering, and optional quality/country filters.
+pub fn search_radio_browser(query: &RadioBrowserQuery) -> Result<Vec<RadioBrowserStation>, String> {
+    let agent = http_agent();
+    let hosts = discover_radio_browser_hosts(&agent);
+
+    let primary_path = build_radio_browser_search_path(query, false);
+    let (active_host, body) = fetch_radio_browser_path(&agent, &hosts, &primary_path)?;
+    let mut stations = parse_radio_browser_stations_json(&body, query.quality)?;
+
+    // When a user searches a plain genre/keyword (e.g. "jazz" or "ambient") without `#`
+    // and name-matching yields relatively few hits, also merge tag-matching stations from
+    // the same healthy mirror so genre queries feel intuitive.
+    let trimmed = query.query.trim();
+    if !trimmed.is_empty()
+        && !trimmed.starts_with('#')
+        && !trimmed.contains(' ')
+        && stations.len() < 25
+    {
+        let tag_path = build_radio_browser_search_path(query, true);
+        if let Ok((_, tag_body)) = fetch_radio_browser_path(&agent, &[active_host], &tag_path) {
+            if let Ok(tag_stations) = parse_radio_browser_stations_json(&tag_body, query.quality) {
+                let mut seen: HashSet<String> = stations.iter().map(|s| s.url.clone()).collect();
+                for st in tag_stations {
+                    if seen.insert(st.url.clone()) {
+                        stations.push(st);
+                    }
+                }
+            }
+        }
+    }
+
+    match query.order {
+        RadioBrowserOrder::Clicks => stations.sort_by(|a, b| b.clickcount.cmp(&a.clickcount)),
+        RadioBrowserOrder::Votes => stations.sort_by(|a, b| b.votes.cmp(&a.votes)),
+        RadioBrowserOrder::Bitrate => stations.sort_by(|a, b| {
+            b.is_flac()
+                .cmp(&a.is_flac())
+                .then_with(|| b.bitrate.cmp(&a.bitrate))
+                .then_with(|| b.clickcount.cmp(&a.clickcount))
+        }),
+    }
+
+    let cap = query.limit.clamp(10, 200);
+    stations.truncate(cap);
+    Ok(stations)
+}
+
+/// Best-effort background click notification recommended by RadioBrowser API
+/// (`/json/url/{stationuuid}`) to keep community popularity counters accurate.
+pub fn notify_radio_browser_click(stationuuid: String) {
+    if stationuuid.trim().is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let host = RADIO_BROWSER_ACTIVE_HOST
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| RADIO_BROWSER_FALLBACK_HOSTS[0].to_string());
+        let url = format!(
+            "https://{host}/json/url/{}",
+            url_encode_component(stationuuid.trim())
+        );
+        let _ = http_agent().get(&url).call();
+    });
 }
 
 /// Imports either a remote `.m3u`/`.pls`/text list URL or creates a single station entry.
@@ -826,8 +1286,9 @@ impl HlsStreamReader {
         if reader.pending_urls.is_empty() {
             return Err("No playable segments in HLS playlist".to_string());
         }
-        // Keep only the last 2 segments on initial tune-in so playback is near-live
-        while reader.pending_urls.len() > 2 {
+        // Keep the last 3 segments on initial tune-in (Apple HLS live-edge recommendation)
+        // so playback has a comfortable jitter cushion without gaps between segments.
+        while reader.pending_urls.len() > 3 {
             reader.pending_urls.pop_front();
         }
         if let Some(first_u) = reader.pending_urls.front() {
@@ -867,17 +1328,21 @@ impl HlsStreamReader {
     fn fetch_next_segment(&mut self) -> io::Result<bool> {
         let mut retries = 0u32;
         while self.pending_urls.is_empty() {
-            if self.stop_flag.load(Ordering::Acquire) || retries > 10 {
+            if self.stop_flag.load(Ordering::Acquire) || retries > 30 {
                 return Ok(false);
             }
-            retries += 1;
-            let wait_ms = ((self.target_duration_secs * 500.0) as u64).clamp(600, 3000);
-            for _ in 0..(wait_ms / 50) {
-                if self.stop_flag.load(Ordering::Acquire) {
-                    return Ok(false);
+            // Poll the media playlist immediately on the first empty check before sleeping,
+            // so we never stall 1–3 s waiting for a segment that is already published!
+            if retries > 0 {
+                let wait_ms = ((self.target_duration_secs * 250.0) as u64).clamp(450, 1200);
+                for _ in 0..(wait_ms / 50) {
+                    if self.stop_flag.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
+            retries += 1;
             if let Ok(resp) = self.agent.get(&self.media_playlist_url).call() {
                 if let Ok(body) = resp.into_body().read_to_string() {
                     self.ingest_media_playlist(&body);
@@ -888,11 +1353,16 @@ impl HlsStreamReader {
         let Some(seg_url) = self.pending_urls.pop_front() else {
             return Ok(false);
         };
-        let resp = self
-            .agent
-            .get(&seg_url)
-            .call()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let resp = match self.agent.get(&seg_url).call() {
+            Ok(r) => r,
+            Err(_) => {
+                // Retry once on transient CDN glitch before reporting error
+                self.agent
+                    .get(&seg_url)
+                    .call()
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+            }
+        };
         let mut raw = Vec::new();
         resp.into_body()
             .into_reader()
@@ -2802,7 +3272,7 @@ impl BufferedStreamReader {
 
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            const MAX_BUF: usize = 256 * 1024;
+            const MAX_BUF: usize = 512 * 1024;
             loop {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
@@ -2885,9 +3355,9 @@ impl BufferedStreamReader {
 
         // Wait briefly for initial prefetch so format probing has clean header bytes
         let (lock, cvar) = &*state;
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut guard = lock.lock().unwrap();
-        while guard.queue.len() < 12 * 1024
+        while guard.queue.len() < 24 * 1024
             && !guard.eof
             && !stop_flag.load(Ordering::Acquire)
             && std::time::Instant::now() < deadline
@@ -3153,6 +3623,7 @@ struct PcmRingState {
     ready: bool,
     ended: bool,
     error: Option<String>,
+    last_consumed_at: Option<Instant>,
 }
 
 /// Decoupled live Internet radio producer.
@@ -3164,6 +3635,7 @@ struct PcmRingState {
 /// the HTTP stream and active recording never disconnect, reset, or lose a single byte.
 pub struct LiveRadioFeed {
     pcm: Arc<(Mutex<PcmRingState>, Condvar)>,
+    info: Arc<Mutex<LiveStreamInfo>>,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -3176,30 +3648,32 @@ impl LiveRadioFeed {
     ) -> Arc<Self> {
         let pcm = Arc::new((
             Mutex::new(PcmRingState {
-                samples: VecDeque::with_capacity(64 * 1024),
+                samples: VecDeque::with_capacity(128 * 1024),
                 sample_rate: 44100,
                 channels: 2,
                 ready: false,
                 ended: false,
                 error: None,
+                last_consumed_at: None,
             }),
             Condvar::new(),
         ));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let pcm_bg = Arc::clone(&pcm);
+        let info_bg = Arc::clone(&info);
         let stop_bg = Arc::clone(&stop_flag);
         std::thread::spawn(move || {
             let mut src = match open_live_stream_source_with_feed(
                 &url,
-                Arc::clone(&info),
+                Arc::clone(&info_bg),
                 Arc::clone(&stop_bg),
                 Some(recorder),
                 feed_id,
             ) {
                 Ok(s) => s,
                 Err(e) => {
-                    if let Ok(mut g) = info.lock() {
+                    if let Ok(mut g) = info_bg.lock() {
                         g.buffering = false;
                     }
                     let (lock, cvar) = &*pcm_bg;
@@ -3216,20 +3690,40 @@ impl LiveRadioFeed {
 
             let sr = src.sample_rate().get().max(8000);
             let ch = src.channels().get().max(1);
-            // Keep up to ~2 s of decoded PCM in the ring; if output is paused/switching,
-            // drop oldest whole frames so HTTP & RadioRecorder never block or stall.
-            let max_ring_samples = (sr as usize) * (ch as usize) * 2;
-            {
-                let (lock, cvar) = &*pcm_bg;
-                if let Ok(mut g) = lock.lock() {
-                    g.sample_rate = sr;
-                    g.channels = ch;
-                    g.ready = true;
-                    cvar.notify_all();
-                }
-            }
+            // Prebuffer ~1.0 s of decoded PCM before starting playback, pace decoding at a
+            // 3.0 s high-water mark while an output device is actively consuming (so we NEVER
+            // prematurely drain and discard BufferedStreamReader / HLS segments!), and fall back
+            // to a rolling 5.0 s drop-oldest ring only when output is paused or detached so
+            // HTTP & RadioRecorder never stall.
+            let prebuffer_samples = (sr as usize) * (ch as usize);
+            let target_ring_samples = (sr as usize) * (ch as usize) * 3;
+            let max_ring_samples = (sr as usize) * (ch as usize) * 5;
+            let prebuffer_deadline = Instant::now() + Duration::from_secs(3);
+            let mut marked_ready = false;
 
             while !stop_bg.load(Ordering::Acquire) {
+                // Real-time backpressure when the audio consumer is active: wait until the PCM
+                // ring dips below 3.0 s before decoding more packets, keeping compressed bursts
+                // and HLS segments intact inside BufferedStreamReader (512 KB).
+                if marked_ready {
+                    let (lock, cvar) = &*pcm_bg;
+                    let mut g = lock.lock().unwrap();
+                    while g.samples.len() >= target_ring_samples
+                        && !stop_bg.load(Ordering::Acquire)
+                        && g.last_consumed_at
+                            .map(|t| t.elapsed() < Duration::from_millis(500))
+                            .unwrap_or(false)
+                    {
+                        let (ng, _) = cvar
+                            .wait_timeout(g, Duration::from_millis(40))
+                            .unwrap();
+                        g = ng;
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+
                 if !src.decode_next_packet() {
                     break;
                 }
@@ -3241,6 +3735,14 @@ impl LiveRadioFeed {
                     g.sample_rate = src.sample_rate.max(8000);
                     g.channels = src.channels.max(1);
                     g.samples.extend(src.samples.iter().copied());
+                    if !marked_ready
+                        && (g.samples.len() >= prebuffer_samples
+                            || Instant::now() >= prebuffer_deadline)
+                    {
+                        g.ready = true;
+                        g.last_consumed_at = Some(Instant::now());
+                        marked_ready = true;
+                    }
                     if g.samples.len() > max_ring_samples {
                         let ch_n = g.channels.max(1) as usize;
                         let excess = g.samples.len() - max_ring_samples;
@@ -3252,17 +3754,24 @@ impl LiveRadioFeed {
                 }
             }
 
-            if let Ok(mut g) = info.lock() {
+            if let Ok(mut g) = info_bg.lock() {
                 g.buffering = false;
             }
             let (lock, cvar) = &*pcm_bg;
             if let Ok(mut g) = lock.lock() {
+                if !marked_ready && !g.samples.is_empty() {
+                    g.ready = true;
+                }
                 g.ended = true;
                 cvar.notify_all();
             }
         });
 
-        Arc::new(Self { pcm, stop_flag })
+        Arc::new(Self {
+            pcm,
+            info,
+            stop_flag,
+        })
     }
 
     pub fn stop(&self) {
@@ -3304,10 +3813,12 @@ impl LiveRadioFeed {
         }
         let sample_rate = guard.sample_rate.max(8000);
         let channels = guard.channels.max(1);
+        guard.last_consumed_at = Some(Instant::now());
         drop(guard);
 
         Ok(LiveRadioOutputSource {
             pcm: Arc::clone(&self.pcm),
+            info: Arc::clone(&self.info),
             feed_stop: Arc::clone(&self.stop_flag),
             consumer_stop,
             sample_rate,
@@ -3322,6 +3833,7 @@ impl LiveRadioFeed {
 /// Dropping this consumer (e.g. on output device switch) NEVER stops the underlying `LiveRadioFeed`!
 pub struct LiveRadioOutputSource {
     pcm: Arc<(Mutex<PcmRingState>, Condvar)>,
+    info: Arc<Mutex<LiveStreamInfo>>,
     feed_stop: Arc<AtomicBool>,
     consumer_stop: Arc<AtomicBool>,
     sample_rate: u32,
@@ -3334,15 +3846,35 @@ impl LiveRadioOutputSource {
     fn refill(&mut self) -> bool {
         let (lock, cvar) = &*self.pcm;
         let mut guard = lock.lock().unwrap();
-        while guard.samples.is_empty()
-            && !guard.ended
-            && !self.feed_stop.load(Ordering::Acquire)
-            && !self.consumer_stop.load(Ordering::Acquire)
-        {
-            let (g, _) = cvar
-                .wait_timeout(guard, Duration::from_millis(50))
-                .unwrap();
-            guard = g;
+        guard.last_consumed_at = Some(Instant::now());
+        cvar.notify_all();
+
+        if guard.samples.is_empty() && !guard.ended {
+            // Genuine underrun: signal buffering to the UI & audio watchdog, then wait smoothly
+            // for ~0.5 s of PCM so transient network stalls recover cleanly without micro-stutters.
+            if let Ok(mut info) = self.info.try_lock() {
+                info.buffering = true;
+            }
+            let min_resume = ((self.sample_rate as usize) * (self.channels as usize)) / 2;
+            let rebuffer_deadline = Instant::now() + Duration::from_secs(3);
+            while guard.samples.len() < min_resume
+                && !guard.ended
+                && !self.feed_stop.load(Ordering::Acquire)
+                && !self.consumer_stop.load(Ordering::Acquire)
+            {
+                if !guard.samples.is_empty() && Instant::now() >= rebuffer_deadline {
+                    break;
+                }
+                guard.last_consumed_at = Some(Instant::now());
+                cvar.notify_all();
+                let (g, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(50))
+                    .unwrap();
+                guard = g;
+            }
+            if let Ok(mut info) = self.info.try_lock() {
+                info.buffering = false;
+            }
         }
         if self.feed_stop.load(Ordering::Acquire)
             || self.consumer_stop.load(Ordering::Acquire)
@@ -3360,6 +3892,8 @@ impl LiveRadioOutputSource {
                 self.local_chunk.push(s);
             }
         }
+        guard.last_consumed_at = Some(Instant::now());
+        cvar.notify_all();
         self.local_pos = 0;
         !self.local_chunk.is_empty()
     }
@@ -3796,11 +4330,13 @@ mod tests {
                 ready: true,
                 ended: false,
                 error: None,
+                last_consumed_at: None,
             }),
             Condvar::new(),
         ));
         let feed = LiveRadioFeed {
             pcm: Arc::clone(&pcm),
+            info: Arc::new(Mutex::new(LiveStreamInfo::default())),
             stop_flag: Arc::new(AtomicBool::new(false)),
         };
 
@@ -3891,6 +4427,107 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn radio_browser_builds_query_paths_and_parses_quality_filters() {
+        let q = RadioBrowserQuery {
+            query: "jazz fm".to_string(),
+            country_code: Some("it".to_string()),
+            quality: RadioBrowserQuality::Flac,
+            order: RadioBrowserOrder::Votes,
+            limit: 80,
+        };
+        let path = build_radio_browser_search_path(&q, false);
+        assert!(path.contains("hidebroken=true"));
+        assert!(path.contains("order=votes"));
+        assert!(path.contains("name=jazz%20fm"));
+        assert!(path.contains("countrycode=IT"));
+        assert!(path.contains("codec=FLAC"));
+
+        let tag_q = RadioBrowserQuery {
+            query: "#ambient".to_string(),
+            country_code: None,
+            quality: RadioBrowserQuality::All,
+            order: RadioBrowserOrder::Clicks,
+            limit: 50,
+        };
+        let tag_path = build_radio_browser_search_path(&tag_q, false);
+        assert!(tag_path.contains("tag=ambient"));
+        assert!(!tag_path.contains("name="));
+
+        let sample_json = r#"[
+            {
+                "stationuuid": "u1",
+                "name": "  Radio   Paradise FLAC \n",
+                "url": "https://rp.example/old",
+                "url_resolved": "https://stream.radioparadise.com/flac",
+                "homepage": "https://radioparadise.com",
+                "countrycode": "us",
+                "tags": "eclectic, rock, indie",
+                "codec": "FLAC",
+                "bitrate": 0,
+                "votes": 5000,
+                "clickcount": 12000,
+                "lastcheckok": 1
+            },
+            {
+                "stationuuid": "u2",
+                "name": "Broken Station",
+                "url_resolved": "https://broken.example/live.mp3",
+                "codec": "MP3",
+                "bitrate": 320,
+                "lastcheckok": 0
+            },
+            {
+                "stationuuid": "u3",
+                "name": "Low Bitrate FM",
+                "url_resolved": "https://low.example/stream.mp3",
+                "countrycode": "IT",
+                "tags": "pop",
+                "codec": "MP3",
+                "bitrate": 128,
+                "votes": 100,
+                "clickcount": 400,
+                "lastcheckok": 1
+            },
+            {
+                "stationuuid": "u4",
+                "name": "HQ Jazz 256",
+                "url_resolved": "https://hq.example/jazz.aac",
+                "countrycode": "IT",
+                "tags": "jazz, smooth jazz",
+                "codec": "AAC",
+                "bitrate": 256,
+                "votes": 300,
+                "clickcount": 900,
+                "lastcheckok": 1
+            },
+            {
+                "stationuuid": "u5",
+                "name": "Duplicate URL",
+                "url_resolved": "https://hq.example/jazz.aac",
+                "codec": "AAC",
+                "bitrate": 256,
+                "lastcheckok": 1
+            }
+        ]"#;
+
+        let all = parse_radio_browser_stations_json(sample_json, RadioBrowserQuality::All).unwrap();
+        assert_eq!(all.len(), 3, "Broken and duplicate URLs must be filtered out");
+        assert_eq!(all[0].name, "Radio Paradise FLAC");
+        assert_eq!(all[0].country_code, "US");
+        assert_eq!(all[0].quality_badge(), "FLAC");
+        let converted = all[0].to_radio_station();
+        assert!(converted.custom);
+        assert_eq!(converted.genre, "eclectic, rock");
+
+        let hq = parse_radio_browser_stations_json(sample_json, RadioBrowserQuality::Hq192).unwrap();
+        assert_eq!(hq.len(), 2, "HQ192 should retain both >=192kbps and lossless FLAC (bitrate=0)");
+
+        let flac = parse_radio_browser_stations_json(sample_json, RadioBrowserQuality::Flac).unwrap();
+        assert_eq!(flac.len(), 1);
+        assert_eq!(flac[0].stationuuid, "u1");
     }
 
     #[test]

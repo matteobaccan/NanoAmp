@@ -2,6 +2,25 @@
 
 All notable changes to **NanoAmp** will be documented in this file.
 
+## [0.2.1] - 2026-12-22
+
+### Added
+- **RadioBrowser Online Search (`ONLINE` tab in `RAD` panel)**:
+  - Search **50,000+ community Internet radio stations** directly from [radio-browser.info](https://www.radio-browser.info/) with zero API key and zero new dependencies.
+  - Automatic mirror discovery (`all.api.radio-browser.info/json/servers`) with fallback hosts, `hidebroken=true` dead-stream filtering, and optional `#tag` search.
+  - Quick filters for **Country** (`All countries`, `IT`, `US`, `GB`, `DE`, `FR`, `ES`, etc.), **Audio Quality** (`ALL` / `HQ 192+` / `FLAC` lossless), and **Sort Order** (`Popular`, `Votes`, `Bitrate`).
+  - Double-click any result to stream & record (`● REC`) immediately; click **`+` / `●` / `×`** to toggle saving/removing a station in your local Radio list, or **`★`** (`F`) to save and favorite it.
+  - Fully localized across all **10 built-in UI languages**.
+- **`● REC` Station-Switch Partial Tagging**: switching radio stations while recording cleanly marks outgoing and incoming incomplete tracks with ` - partial`.
+
+### Fixed
+- **Live Radio & HLS Buffering / Audio Continuity (`src/radio.rs`)**:
+  - Added real-time decoder backpressure to `LiveRadioFeed` (`1.0 s` initial PCM prebuffer, `3.0 s` active-playback high-water mark, `512 KB` compressed prefetch buffer) so bursts and HLS segments are no longer prematurely drained and discarded, eliminating 1–4 s playback pauses and audio glitches after ~3 seconds while keeping HTTP & `● REC` non-blocking when paused or switching output devices.
+  - Improved `HlsStreamReader` live-edge buffering (3 segments on tune-in, immediate `.m3u8` polling when the queue empties, and single retry on transient CDN glitches) and smooth ~0.5 s underrun rebuffering with watchdog `buffering` signaling.
+
+### Changed
+- Upgraded audio and HTTP crates to **`rodio 0.23`** (native `f32` playback pipeline) and **`ureq 3.x`**, and updated GitHub Actions workflows.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

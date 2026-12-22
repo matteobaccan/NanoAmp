@@ -19,8 +19,10 @@ use crate::metadata::{
     write_track_tags, EditableTags, TrackDetails, TrackSummary,
 };
 use crate::radio::{
-    fetch_recommended_directory, import_stations_from_url, load_cached_directory, LiveStreamInfo,
-    RadioRecordSettings, RadioStation, RECOMMENDED_REPO_URL,
+    fetch_recommended_directory, import_stations_from_url, load_cached_directory,
+    notify_radio_browser_click, search_radio_browser, LiveStreamInfo, RadioBrowserOrder,
+    RadioBrowserQuality, RadioBrowserQuery, RadioBrowserStation, RadioRecordSettings,
+    RadioStation, RADIO_BROWSER_COUNTRIES, RADIO_BROWSER_HOME_URL, RECOMMENDED_REPO_URL,
 };
 use crate::tray::{SystemTray, TrayEvent, TrayMenuLabels};
 use crate::win_drag::WindowDragger;
@@ -50,6 +52,12 @@ enum PromptTab {
 enum PlaylistViewMode {
     Files,
     Radio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadioSourceTab {
+    Curated,
+    Online,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +149,7 @@ pub struct NanoAmpApp {
 
     // Internet Radio directory & live streaming state
     playlist_mode: PlaylistViewMode,
+    radio_source_tab: RadioSourceTab,
     radio_directory: Vec<RadioStation>,
     radio_all: Vec<RadioStation>,
     radio_filtered_indices: Vec<usize>,
@@ -157,6 +166,18 @@ pub struct NanoAmpApp {
     show_add_radio_bar: bool,
     add_radio_url: String,
     add_radio_name: String,
+    // RadioBrowser Online search state
+    radio_online_query: String,
+    radio_online_country: Option<String>,
+    radio_online_quality: RadioBrowserQuality,
+    radio_online_order: RadioBrowserOrder,
+    radio_online_results: Vec<RadioBrowserStation>,
+    radio_online_inspected_idx: Option<usize>,
+    radio_online_rx: Option<Receiver<Result<Vec<RadioBrowserStation>, String>>>,
+    radio_online_searching: bool,
+    radio_online_loaded_once: bool,
+    radio_online_error: Option<String>,
+    active_online_radio: Option<RadioStation>,
 
     // UI transient state
     prompt_tab: PromptTab,
@@ -279,6 +300,7 @@ impl NanoAmpApp {
             scanning: false,
             scan_count: 0,
             playlist_mode: PlaylistViewMode::Files,
+            radio_source_tab: RadioSourceTab::Curated,
             radio_directory,
             radio_all: Vec::new(),
             radio_filtered_indices: Vec::new(),
@@ -295,6 +317,17 @@ impl NanoAmpApp {
             show_add_radio_bar: false,
             add_radio_url: String::new(),
             add_radio_name: String::new(),
+            radio_online_query: String::new(),
+            radio_online_country: None,
+            radio_online_quality: RadioBrowserQuality::All,
+            radio_online_order: RadioBrowserOrder::Clicks,
+            radio_online_results: Vec::new(),
+            radio_online_inspected_idx: None,
+            radio_online_rx: None,
+            radio_online_searching: false,
+            radio_online_loaded_once: false,
+            radio_online_error: None,
+            active_online_radio: None,
             prompt_tab: PromptTab::Lyrics,
             seeking_preview: None,
             marquee_offset: 0.0,
@@ -1027,6 +1060,7 @@ impl NanoAmpApp {
             return;
         };
         self.playing_idx = None;
+        self.active_online_radio = None;
         self.playing_radio_idx = Some(idx);
         self.inspected_radio_idx = Some(idx);
         self.ab_loop_a = None;
@@ -1044,7 +1078,191 @@ impl NanoAmpApp {
         }
     }
 
+    fn play_online_radio_station(&mut self, online_idx: usize) {
+        let Some(rb) = self.radio_online_results.get(online_idx).cloned() else {
+            return;
+        };
+        self.radio_online_inspected_idx = Some(online_idx);
+        notify_radio_browser_click(rb.stationuuid.clone());
+
+        if let Some(existing_idx) = self.radio_all.iter().position(|s| s.url == rb.url) {
+            self.play_radio_station(existing_idx);
+            return;
+        }
+
+        let station = rb.to_radio_station();
+        self.playing_idx = None;
+        self.playing_radio_idx = None;
+        self.active_online_radio = Some(station.clone());
+        self.ab_loop_a = None;
+        self.ab_loop_b = None;
+        self.last_synced_lyric_idx = None;
+        self.marquee_offset = 0.0;
+        self.seeking_preview = None;
+        self.sync_active_recorder_settings();
+        match self.audio.play_stream(&station) {
+            Ok(()) => {
+                self.set_toast(format!("{} {}", self.tr().radio_buffering, station.name));
+            }
+            Err(err) => self.set_toast(err),
+        }
+    }
+
+    fn save_online_radio_station(&mut self, rb: &RadioBrowserStation, also_favorite: bool) {
+        let url = rb.url.clone();
+        let is_custom_saved = self.config.custom_radios.iter().any(|c| c.url == url);
+        let already_in_list = self.radio_all.iter().any(|s| s.url == url);
+
+        // Clicking the `+` / `●` toggle on an already-saved custom station removes it again!
+        if !also_favorite && is_custom_saved {
+            let was_playing = self.active_radio_url() == Some(url.as_str());
+            self.remove_custom_radio(&url);
+            if was_playing && self.playing_radio_idx.is_none() {
+                self.active_online_radio = Some(rb.to_radio_station());
+            }
+            let prefix = self.tr().radio_online_removed;
+            self.set_toast(format!("{prefix} {}", rb.name));
+            return;
+        }
+
+        if !already_in_list {
+            let station = rb.to_radio_station();
+            if !is_custom_saved {
+                self.config.custom_radios.push(station);
+            }
+            self.rebuild_radio_list();
+        }
+        if also_favorite {
+            if !self.config.favorite_radios.remove(&url) {
+                self.config.favorite_radios.insert(url.clone());
+            }
+            if self.config.radio_favorites_only {
+                self.rebuild_radio_filtered_indices();
+            }
+        }
+        if let Some(idx) = self.radio_all.iter().position(|s| s.url == url) {
+            if self
+                .active_online_radio
+                .as_ref()
+                .map(|a| a.url == url)
+                .unwrap_or(false)
+            {
+                self.playing_radio_idx = Some(idx);
+                self.inspected_radio_idx = Some(idx);
+                self.active_online_radio = None;
+            }
+        }
+        self.mark_config_dirty();
+        if !also_favorite {
+            let s = self.tr();
+            if already_in_list {
+                let msg = s.radio_online_already_saved;
+                self.set_toast(msg);
+            } else {
+                self.set_toast(format!("{} {}", s.radio_online_saved, rb.name));
+            }
+        }
+    }
+
+    fn toggle_active_radio_favorite(&mut self) {
+        if let Some(idx) = self.playing_radio_idx {
+            self.toggle_radio_favorite(idx);
+            return;
+        }
+        if let Some(active) = self.active_online_radio.clone() {
+            let url = active.url.clone();
+            if !self.radio_all.iter().any(|s| s.url == url)
+                && !self.config.custom_radios.iter().any(|c| c.url == url)
+            {
+                self.config.custom_radios.push(active);
+                self.rebuild_radio_list();
+            }
+            if !self.config.favorite_radios.remove(&url) {
+                self.config.favorite_radios.insert(url.clone());
+            }
+            if let Some(idx) = self.radio_all.iter().position(|s| s.url == url) {
+                self.playing_radio_idx = Some(idx);
+                self.inspected_radio_idx = Some(idx);
+                self.active_online_radio = None;
+            }
+            self.mark_config_dirty();
+            if self.config.radio_favorites_only {
+                self.rebuild_radio_filtered_indices();
+            }
+            return;
+        }
+        if self.radio_source_tab == RadioSourceTab::Online {
+            if let Some(rb) = self
+                .radio_online_inspected_idx
+                .and_then(|i| self.radio_online_results.get(i))
+                .cloned()
+            {
+                self.save_online_radio_station(&rb, true);
+                return;
+            }
+        }
+        if let Some(idx) = self.inspected_radio_idx {
+            self.toggle_radio_favorite(idx);
+        }
+    }
+
+    fn start_radio_browser_search(&mut self) {
+        self.radio_online_searching = true;
+        self.radio_online_loaded_once = true;
+        self.radio_online_error = None;
+        let query = RadioBrowserQuery {
+            query: self.radio_online_query.trim().to_string(),
+            country_code: self.radio_online_country.clone(),
+            quality: self.radio_online_quality,
+            order: self.radio_online_order,
+            limit: 100,
+        };
+        let (tx, rx) = mpsc::channel();
+        self.radio_online_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(search_radio_browser(&query));
+        });
+    }
+
+    fn playing_radio_station(&self) -> Option<&RadioStation> {
+        self.playing_radio_idx
+            .and_then(|i| self.radio_all.get(i))
+            .or(self.active_online_radio.as_ref())
+    }
+
+    fn inspected_or_playing_radio_station(&self) -> Option<RadioStation> {
+        if let Some(st) = self.playing_radio_station() {
+            return Some(st.clone());
+        }
+        if self.radio_source_tab == RadioSourceTab::Online {
+            if let Some(rb) = self
+                .radio_online_inspected_idx
+                .and_then(|i| self.radio_online_results.get(i))
+            {
+                return Some(rb.to_radio_station());
+            }
+        }
+        self.inspected_radio_idx
+            .and_then(|i| self.radio_all.get(i))
+            .cloned()
+    }
+
     fn next_radio_station(&mut self) {
+        if self.radio_source_tab == RadioSourceTab::Online && !self.radio_online_results.is_empty()
+        {
+            let cur_url = self.active_radio_url().map(ToString::to_string);
+            let cur_pos = cur_url
+                .as_deref()
+                .and_then(|u| self.radio_online_results.iter().position(|r| r.url == u))
+                .or(self.radio_online_inspected_idx);
+            let len = self.radio_online_results.len();
+            let next = match cur_pos {
+                Some(pos) if pos + 1 < len => pos + 1,
+                _ => 0,
+            };
+            self.play_online_radio_station(next);
+            return;
+        }
         let pool = if self.radio_filtered_indices.is_empty() {
             if self.config.radio_favorites_only {
                 let msg = self.tr().radio_no_favs;
@@ -1082,6 +1300,21 @@ impl NanoAmpApp {
     }
 
     fn prev_radio_station(&mut self) {
+        if self.radio_source_tab == RadioSourceTab::Online && !self.radio_online_results.is_empty()
+        {
+            let cur_url = self.active_radio_url().map(ToString::to_string);
+            let cur_pos = cur_url
+                .as_deref()
+                .and_then(|u| self.radio_online_results.iter().position(|r| r.url == u))
+                .or(self.radio_online_inspected_idx);
+            let len = self.radio_online_results.len();
+            let prev = match cur_pos {
+                Some(0) | None => len - 1,
+                Some(pos) => pos - 1,
+            };
+            self.play_online_radio_station(prev);
+            return;
+        }
         let pool = if self.radio_filtered_indices.is_empty() {
             if self.config.radio_favorites_only {
                 let msg = self.tr().radio_no_favs;
@@ -1149,9 +1382,7 @@ impl NanoAmpApp {
     }
 
     fn active_radio_url(&self) -> Option<&str> {
-        self.playing_radio_idx
-            .and_then(|idx| self.radio_all.get(idx))
-            .map(|s| s.url.as_str())
+        self.playing_radio_station().map(|s| s.url.as_str())
     }
 
     fn current_record_settings(&self) -> Option<RadioRecordSettings> {
@@ -1271,6 +1502,27 @@ impl NanoAmpApp {
                 }
             }
         }
+        if let Some(rx) = &self.radio_online_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.radio_online_searching = false;
+                self.radio_online_rx = None;
+                match res {
+                    Ok(results) => {
+                        self.radio_online_error = None;
+                        self.radio_online_results = results;
+                        self.radio_online_inspected_idx = if self.radio_online_results.is_empty() {
+                            None
+                        } else {
+                            Some(0)
+                        };
+                    }
+                    Err(e) => {
+                        self.radio_online_error = Some(e.clone());
+                        self.set_toast(e);
+                    }
+                }
+            }
+        }
     }
 
     fn is_radio_active(&self) -> bool {
@@ -1311,6 +1563,7 @@ impl NanoAmpApp {
         match self.audio.play_file(&path) {
             Ok(()) => {
                 self.playing_radio_idx = None;
+                self.active_online_radio = None;
                 self.playing_idx = Some(idx);
                 self.marquee_offset = 0.0;
                 self.seeking_preview = None;
@@ -1695,7 +1948,12 @@ impl NanoAmpApp {
             PlaybackState::Paused => self.audio.resume(),
             PlaybackState::Stopped => {
                 if self.playlist_mode == PlaylistViewMode::Radio {
-                    if let Some(idx) = self
+                    if self.radio_source_tab == RadioSourceTab::Online
+                        && !self.radio_online_results.is_empty()
+                    {
+                        let idx = self.radio_online_inspected_idx.unwrap_or(0);
+                        self.play_online_radio_station(idx);
+                    } else if let Some(idx) = self
                         .playing_radio_idx
                         .or(self.inspected_radio_idx)
                         .filter(|i| {
@@ -2040,9 +2298,7 @@ impl NanoAmpApp {
         }
         if toggle_fav_key {
             if self.is_radio_active() {
-                if let Some(idx) = self.playing_radio_idx.or(self.inspected_radio_idx) {
-                    self.toggle_radio_favorite(idx);
-                }
+                self.toggle_active_radio_favorite();
             } else if let Some(idx) = self.playing_idx.or(self.inspected_idx) {
                 self.toggle_favorite(idx);
             }
@@ -2939,6 +3195,8 @@ impl NanoAmpApp {
                             if is_live_stream {
                                 if let Some(ridx) = self.playing_radio_idx {
                                     self.play_radio_station(ridx);
+                                } else if let Some(st) = self.active_online_radio.clone() {
+                                    let _ = self.audio.play_stream(&st);
                                 }
                             } else {
                                 let _ = self.audio.seek(Duration::ZERO);
@@ -3033,14 +3291,19 @@ impl NanoAmpApp {
                 } else {
                     self.favorites_in_playlist_count()
                 };
+                let cur_radio_for_fav = if radio_mode_controls || is_live_stream {
+                    self.inspected_or_playing_radio_station()
+                } else {
+                    None
+                };
                 let cur_idx = if radio_mode_controls || is_live_stream {
-                    self.playing_radio_idx.or(self.inspected_radio_idx)
+                    None
                 } else {
                     self.playing_idx.or(self.inspected_idx)
                 };
                 let cur_is_fav = if radio_mode_controls || is_live_stream {
-                    cur_idx
-                        .and_then(|i| self.radio_all.get(i))
+                    cur_radio_for_fav
+                        .as_ref()
                         .map(|st| self.config.favorite_radios.contains(&st.url))
                         .unwrap_or(false)
                 } else {
@@ -3094,16 +3357,20 @@ impl NanoAmpApp {
                     }
 
                     // Quick star button to favorite/unfavorite the current track or radio directly from the deck
-                    if let Some(idx) = cur_idx {
+                    if radio_mode_controls || is_live_stream {
+                        if cur_radio_for_fav.is_some()
+                            && star_icon_button(ui, cur_is_fav, pal)
+                                .on_hover_text(s.tip_fav_star)
+                                .clicked()
+                        {
+                            self.toggle_active_radio_favorite();
+                        }
+                    } else if let Some(idx) = cur_idx {
                         if star_icon_button(ui, cur_is_fav, pal)
                             .on_hover_text(s.tip_fav_star)
                             .clicked()
                         {
-                            if radio_mode_controls || is_live_stream {
-                                self.toggle_radio_favorite(idx);
-                            } else {
-                                self.toggle_favorite(idx);
-                            }
+                            self.toggle_favorite(idx);
                         }
                     }
                 });
@@ -3565,12 +3832,7 @@ impl NanoAmpApp {
     ) {
         let s = self.tr();
         if self.is_radio_active() {
-            if let Some(st) = self
-                .playing_radio_idx
-                .or(self.inspected_radio_idx)
-                .and_then(|i| self.radio_all.get(i))
-                .cloned()
-            {
+            if let Some(st) = self.inspected_or_playing_radio_station() {
                 let live_info = self.audio.live_info();
                 self.draw_radio_info_panel(ui, &st, live_info.as_ref(), pal);
                 return;
@@ -3857,11 +4119,18 @@ impl NanoAmpApp {
             let rec_active = self.audio.is_recording();
             let rec_lbl = if rec_active { "■ REC" } else { "● REC" };
             draw_winamp_titlebar(ui, s.radio_title, false, pal, |ui| {
-                if bevel_button(ui, "Directory ↗", 82.0, false, pal)
-                    .on_hover_text(RECOMMENDED_REPO_URL)
+                let is_online =
+                    self.active_online_radio.is_some() || self.radio_source_tab == RadioSourceTab::Online;
+                let (dir_lbl, dir_url) = if is_online {
+                    ("RadioBrowser ↗", RADIO_BROWSER_HOME_URL)
+                } else {
+                    ("Directory ↗", RECOMMENDED_REPO_URL)
+                };
+                if bevel_button(ui, dir_lbl, if is_online { 98.0 } else { 82.0 }, false, pal)
+                    .on_hover_text(dir_url)
                     .clicked()
                 {
-                    let _ = open::that(RECOMMENDED_REPO_URL);
+                    let _ = open::that(dir_url);
                 }
                 if let Some(hp) = &homepage {
                     if bevel_button(ui, "Site ↗", 54.0, false, pal)
@@ -4475,19 +4744,32 @@ impl NanoAmpApp {
 
     fn draw_radio_panel(&mut self, ui: &mut Ui, pal: ThemePalette) {
         let s = self.tr();
-        winamp_module_frame(ui, pal, |ui| {
-            draw_winamp_titlebar(
-                ui,
-                &format!(
-                    "{}  [{} / {} {}]",
+        let is_online_tab = self.radio_source_tab == RadioSourceTab::Online;
+        let title_str = if is_online_tab {
+            if self.radio_online_searching {
+                format!("{}  [{} ...]", s.radio_title, s.radio_src_online)
+            } else {
+                format!(
+                    "{}  [{}: {} {}]",
                     s.radio_title,
-                    self.radio_filtered_indices.len(),
-                    self.radio_all.len(),
+                    s.radio_src_online,
+                    self.radio_online_results.len(),
                     s.radio_stations_word
-                ),
-                false,
-                pal,
-                |ui| {
+                )
+            }
+        } else {
+            format!(
+                "{}  [{} / {} {}]",
+                s.radio_title,
+                self.radio_filtered_indices.len(),
+                self.radio_all.len(),
+                s.radio_stations_word
+            )
+        };
+        let mut trigger_online_search = false;
+        winamp_module_frame(ui, pal, |ui| {
+            draw_winamp_titlebar(ui, &title_str, false, pal, |ui| {
+                if !is_online_tab {
                     let sync_lbl = if self.radio_syncing {
                         "..."
                     } else {
@@ -4512,99 +4794,288 @@ impl NanoAmpApp {
                     {
                         self.scroll_to_playing_radio = true;
                     }
-                    let _ = led_toggle_pill(ui, s.tab_radio, true, pal.lcd_cyan, pal);
-                    if led_toggle_pill(ui, s.tab_files, false, pal.lcd_green, pal).clicked() {
-                        self.playlist_mode = PlaylistViewMode::Files;
-                        if self.playing_idx.is_some() {
-                            self.scroll_to_playing = true;
-                        }
+                }
+                let _ = led_toggle_pill(ui, s.tab_radio, true, pal.lcd_cyan, pal);
+                if led_toggle_pill(ui, s.tab_files, false, pal.lcd_green, pal).clicked() {
+                    self.playlist_mode = PlaylistViewMode::Files;
+                    if self.playing_idx.is_some() {
+                        self.scroll_to_playing = true;
                     }
-                },
-            );
+                }
+            });
 
             ui.add_space(5.0);
 
-            // Search + Genre filter row
-            let mut play_first_filtered = false;
-            let mut genre_changed = false;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(s.search_label)
-                        .font(FontId::monospace(10.5))
-                        .color(pal.lcd_cyan),
-                );
-                let filter_w = (ui.available_width() - 225.0).max(110.0);
-                let resp = ui.add_sized(
-                    [filter_w, 22.0],
-                    egui::TextEdit::singleline(&mut self.radio_filter_query)
-                        .hint_text(s.radio_search_hint)
-                        .font(FontId::monospace(11.5))
-                        .text_color(pal.lcd_green),
-                );
-                if self.focus_search_next {
-                    resp.request_focus();
-                    self.focus_search_next = false;
-                }
-                if resp.changed() {
-                    self.rebuild_radio_filtered_indices();
-                }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    play_first_filtered = true;
-                }
-                if !self.radio_filter_query.is_empty()
-                    && bevel_button(ui, "×", 22.0, false, pal).clicked()
-                {
-                    self.radio_filter_query.clear();
-                    self.rebuild_radio_filtered_indices();
-                }
+            if is_online_tab {
+                // Row 1: Source pills + full-width Query box + Clear + Search button
+                ui.horizontal(|ui| {
+                    if led_toggle_pill(ui, s.radio_src_curated, false, pal.lcd_green, pal).clicked()
+                    {
+                        self.radio_source_tab = RadioSourceTab::Curated;
+                    }
+                    let _ = led_toggle_pill(ui, s.radio_src_online, true, pal.lcd_amber, pal)
+                        .on_hover_text(RADIO_BROWSER_HOME_URL);
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let selected_lbl = self
-                        .radio_selected_genre
-                        .as_deref()
-                        .map(|g| truncate_label(g, 20))
-                        .unwrap_or_else(|| s.radio_all_genres.to_string());
-                    egui::ComboBox::from_id_salt("radio_genre_combo")
-                        .selected_text(
-                            RichText::new(selected_lbl)
+                    let right_reserve = if self.radio_online_query.is_empty() {
+                        78.0
+                    } else {
+                        108.0
+                    };
+                    let search_w = (ui.available_width() - right_reserve).max(120.0);
+                    let resp = ui.add_sized(
+                        [search_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.radio_online_query)
+                            .hint_text(s.radio_online_search_hint)
+                            .font(FontId::monospace(11.5))
+                            .text_color(pal.lcd_green),
+                    );
+                    if self.focus_search_next {
+                        resp.request_focus();
+                        self.focus_search_next = false;
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        trigger_online_search = true;
+                    }
+                    if !self.radio_online_query.is_empty()
+                        && bevel_button(ui, "×", 22.0, false, pal).clicked()
+                    {
+                        self.radio_online_query.clear();
+                        trigger_online_search = true;
+                    }
+                    let btn_lbl = if self.radio_online_searching {
+                        "..."
+                    } else {
+                        s.radio_online_btn_search
+                    };
+                    if bevel_button(ui, btn_lbl, 68.0, self.radio_online_searching, pal).clicked() {
+                        trigger_online_search = true;
+                    }
+                });
+
+                // Row 2: Quality chips (ALL / HQ 192+ / FLAC) + Country + Sort order
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if led_toggle_pill(
+                        ui,
+                        s.radio_online_quality_all,
+                        self.radio_online_quality == RadioBrowserQuality::All,
+                        pal.lcd_green,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        self.radio_online_quality = RadioBrowserQuality::All;
+                        trigger_online_search = true;
+                    }
+                    if led_toggle_pill(
+                        ui,
+                        "HQ 192+",
+                        self.radio_online_quality == RadioBrowserQuality::Hq192,
+                        pal.lcd_cyan,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        self.radio_online_quality = RadioBrowserQuality::Hq192;
+                        trigger_online_search = true;
+                    }
+                    if led_toggle_pill(
+                        ui,
+                        "FLAC",
+                        self.radio_online_quality == RadioBrowserQuality::Flac,
+                        pal.lcd_amber,
+                        pal,
+                    )
+                    .clicked()
+                    {
+                        self.radio_online_quality = RadioBrowserQuality::Flac;
+                        trigger_online_search = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let order_lbl = match self.radio_online_order {
+                            RadioBrowserOrder::Clicks => s.radio_online_order_clicks,
+                            RadioBrowserOrder::Votes => s.radio_online_order_votes,
+                            RadioBrowserOrder::Bitrate => s.radio_online_order_bitrate,
+                        };
+                        egui::ComboBox::from_id_salt("radio_online_order_combo")
+                            .selected_text(
+                                RichText::new(order_lbl)
+                                    .font(FontId::monospace(10.0))
+                                    .color(pal.lcd_amber),
+                            )
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                for &(ord, lbl) in &[
+                                    (RadioBrowserOrder::Clicks, s.radio_online_order_clicks),
+                                    (RadioBrowserOrder::Votes, s.radio_online_order_votes),
+                                    (RadioBrowserOrder::Bitrate, s.radio_online_order_bitrate),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.radio_online_order == ord, lbl)
+                                        .clicked()
+                                    {
+                                        self.radio_online_order = ord;
+                                        trigger_online_search = true;
+                                    }
+                                }
+                            });
+                        ui.label(
+                            RichText::new(s.sort_label)
                                 .font(FontId::monospace(10.0))
-                                .color(pal.lcd_amber),
-                        )
-                        .width(152.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.radio_selected_genre.is_none(),
-                                    s.radio_all_genres,
-                                )
-                                .clicked()
-                            {
-                                self.radio_selected_genre = None;
-                                genre_changed = true;
-                            }
-                            ui.separator();
-                            for g in &self.radio_genres {
-                                let is_sel = self.radio_selected_genre.as_deref() == Some(g.as_str());
-                                if ui.selectable_label(is_sel, g).clicked() {
-                                    self.radio_selected_genre = Some(g.clone());
+                                .color(pal.text_muted),
+                        );
+
+                        ui.add_space(6.0);
+
+                        let cur_cc_lbl = self
+                            .radio_online_country
+                            .as_deref()
+                            .map(|cc| {
+                                RADIO_BROWSER_COUNTRIES
+                                    .iter()
+                                    .find(|(code, _)| code.eq_ignore_ascii_case(cc))
+                                    .map(|(_, label)| truncate_label(label, 15))
+                                    .unwrap_or_else(|| cc.to_string())
+                            })
+                            .unwrap_or_else(|| truncate_label(s.radio_online_all_countries, 15));
+                        egui::ComboBox::from_id_salt("radio_online_country_combo")
+                            .selected_text(
+                                RichText::new(cur_cc_lbl)
+                                    .font(FontId::monospace(10.0))
+                                    .color(pal.lcd_cyan),
+                            )
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.radio_online_country.is_none(),
+                                        s.radio_online_all_countries,
+                                    )
+                                    .clicked()
+                                {
+                                    self.radio_online_country = None;
+                                    trigger_online_search = true;
+                                }
+                                ui.separator();
+                                for &(code, label) in RADIO_BROWSER_COUNTRIES {
+                                    let is_sel = self
+                                        .radio_online_country
+                                        .as_deref()
+                                        .map(|c| c.eq_ignore_ascii_case(code))
+                                        .unwrap_or(false);
+                                    if ui.selectable_label(is_sel, label).clicked() {
+                                        self.radio_online_country = Some(code.to_string());
+                                        trigger_online_search = true;
+                                    }
+                                }
+                            });
+                        ui.label(
+                            RichText::new(s.radio_online_country_label)
+                                .font(FontId::monospace(10.0))
+                                .color(pal.text_muted),
+                        );
+                    });
+                });
+            } else {
+                // Curated directory Source pills + Search + Genre filter row
+                let mut play_first_filtered = false;
+                let mut genre_changed = false;
+                ui.horizontal(|ui| {
+                    let _ = led_toggle_pill(ui, s.radio_src_curated, true, pal.lcd_green, pal);
+                    if led_toggle_pill(ui, s.radio_src_online, false, pal.lcd_amber, pal)
+                        .on_hover_text(RADIO_BROWSER_HOME_URL)
+                        .clicked()
+                    {
+                        self.radio_source_tab = RadioSourceTab::Online;
+                        if !self.radio_online_loaded_once && !self.radio_online_searching {
+                            trigger_online_search = true;
+                        }
+                    }
+
+                    let curated_reserve = if self.radio_filter_query.is_empty() {
+                        234.0
+                    } else {
+                        264.0
+                    };
+                    let filter_w = (ui.available_width() - curated_reserve).max(110.0);
+                    let resp = ui.add_sized(
+                        [filter_w, 22.0],
+                        egui::TextEdit::singleline(&mut self.radio_filter_query)
+                            .hint_text(s.radio_search_hint)
+                            .font(FontId::monospace(11.5))
+                            .text_color(pal.lcd_green),
+                    );
+                    if self.focus_search_next {
+                        resp.request_focus();
+                        self.focus_search_next = false;
+                    }
+                    if resp.changed() {
+                        self.rebuild_radio_filtered_indices();
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        play_first_filtered = true;
+                    }
+                    if !self.radio_filter_query.is_empty()
+                        && bevel_button(ui, "×", 22.0, false, pal).clicked()
+                    {
+                        self.radio_filter_query.clear();
+                        self.rebuild_radio_filtered_indices();
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let selected_lbl = self
+                            .radio_selected_genre
+                            .as_deref()
+                            .map(|g| truncate_label(g, 19))
+                            .unwrap_or_else(|| s.radio_all_genres.to_string());
+                        egui::ComboBox::from_id_salt("radio_genre_combo")
+                            .selected_text(
+                                RichText::new(selected_lbl)
+                                    .font(FontId::monospace(10.0))
+                                    .color(pal.lcd_amber),
+                            )
+                            .width(146.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.radio_selected_genre.is_none(),
+                                        s.radio_all_genres,
+                                    )
+                                    .clicked()
+                                {
+                                    self.radio_selected_genre = None;
                                     genre_changed = true;
                                 }
-                            }
-                        });
-                    ui.label(
-                        RichText::new(s.radio_genre_label)
-                            .font(FontId::monospace(10.0))
-                            .color(pal.text_muted),
-                    );
+                                ui.separator();
+                                for g in &self.radio_genres {
+                                    let is_sel =
+                                        self.radio_selected_genre.as_deref() == Some(g.as_str());
+                                    if ui.selectable_label(is_sel, g).clicked() {
+                                        self.radio_selected_genre = Some(g.clone());
+                                        genre_changed = true;
+                                    }
+                                }
+                            });
+                        ui.label(
+                            RichText::new(s.radio_genre_label)
+                                .font(FontId::monospace(10.0))
+                                .color(pal.text_muted),
+                        );
+                    });
                 });
-            });
-            if genre_changed {
-                self.rebuild_radio_filtered_indices();
-            }
-            if play_first_filtered {
-                if let Some(&first_idx) = self.radio_filtered_indices.first() {
-                    self.play_radio_station(first_idx);
+                if genre_changed {
+                    self.rebuild_radio_filtered_indices();
                 }
+                if play_first_filtered {
+                    if let Some(&first_idx) = self.radio_filtered_indices.first() {
+                        self.play_radio_station(first_idx);
+                    }
+                }
+            }
+            if trigger_online_search {
+                self.start_radio_browser_search();
             }
 
             // Radio Recording control bar (REC toggle, By-Song / Single-File mode, Max Minutes, Folder)
@@ -4646,8 +5117,7 @@ impl NanoAmpApp {
                 if self.config.radio_record_mode == RadioRecordMode::ByTrack {
                     let cur_url = self.active_radio_url().map(ToString::to_string);
                     let cur_station_name = self
-                        .playing_radio_idx
-                        .and_then(|idx| self.radio_all.get(idx))
+                        .playing_radio_station()
                         .map(|st| st.name.clone());
                     let cur_split = self.config.effective_radio_split_mode(cur_url.as_deref());
                     let is_override = self.config.has_radio_split_override(cur_url.as_deref());
@@ -4864,8 +5334,8 @@ impl NanoAmpApp {
                 }
             });
 
-            // Optional inline Add / Import URL bar
-            if self.show_add_radio_bar {
+            // Optional inline Add / Import URL bar (Curated mode)
+            if !is_online_tab && self.show_add_radio_bar {
                 ui.add_space(4.0);
                 let mut trigger_import = false;
                 ui.horizontal(|ui| {
@@ -4904,6 +5374,238 @@ impl NanoAmpApp {
             ui.add_space(5.0);
 
             let available_h = (ui.available_height() - 16.0).max(70.0);
+
+            if is_online_tab {
+                let mut online_clicked_inspect = None;
+                let mut online_double_clicked_play = None;
+                let mut online_save_station: Option<(RadioBrowserStation, bool)> = None;
+                let active_url = if self.audio.is_live_stream() {
+                    self.active_radio_url().map(ToString::to_string)
+                } else {
+                    None
+                };
+
+                Frame::new()
+                    .fill(pal.lcd_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.bevel_dark))
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let row_h = 21.0;
+                        let total_rows = self.radio_online_results.len();
+
+                        let scroll = egui::ScrollArea::vertical()
+                            .id_salt("radio_online_results_scroll")
+                            .min_scrolled_height(available_h)
+                            .max_height(available_h)
+                            .auto_shrink([false, false]);
+
+                        scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
+                            if self.radio_online_searching && total_rows == 0 {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new(s.radio_online_searching)
+                                            .font(FontId::monospace(11.5))
+                                            .color(pal.lcd_amber),
+                                    );
+                                });
+                                return;
+                            }
+                            if total_rows == 0 {
+                                ui.centered_and_justified(|ui| {
+                                    let (msg, col) = if let Some(err) = &self.radio_online_error {
+                                        (err.as_str(), pal.lcd_red)
+                                    } else {
+                                        (s.radio_online_empty, pal.lcd_green_dim)
+                                    };
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .font(FontId::monospace(11.0))
+                                            .color(col),
+                                    );
+                                });
+                                return;
+                            }
+
+                            for vis_row in row_range {
+                                let rb = &self.radio_online_results[vis_row];
+                                let is_playing = active_url.as_deref() == Some(rb.url.as_str());
+                                let is_inspected = self.radio_online_inspected_idx == Some(vis_row);
+                                let is_fav = self.config.favorite_radios.contains(&rb.url);
+                                let is_custom_saved =
+                                    self.config.custom_radios.iter().any(|c| c.url == rb.url);
+                                let is_saved =
+                                    is_custom_saved || self.radio_all.iter().any(|st| st.url == rb.url);
+
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), row_h),
+                                    Sense::click(),
+                                );
+
+                                let star_rect = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 2.0, rect.top()),
+                                    Pos2::new(rect.left() + 20.0, rect.bottom()),
+                                );
+                                let save_rect = Rect::from_min_max(
+                                    Pos2::new(rect.right() - 22.0, rect.top()),
+                                    Pos2::new(rect.right() - 2.0, rect.bottom()),
+                                );
+                                let star_hovered = resp
+                                    .hover_pos()
+                                    .map(|p| star_rect.contains(p))
+                                    .unwrap_or(false);
+                                let save_hovered = resp
+                                    .hover_pos()
+                                    .map(|p| save_rect.contains(p))
+                                    .unwrap_or(false);
+                                let clicked_star = resp.clicked()
+                                    && resp
+                                        .interact_pointer_pos()
+                                        .map(|p| star_rect.contains(p))
+                                        .unwrap_or(false);
+                                let clicked_save = resp.clicked()
+                                    && resp
+                                        .interact_pointer_pos()
+                                        .map(|p| save_rect.contains(p))
+                                        .unwrap_or(false);
+
+                                let bg = if is_playing {
+                                    pal.pl_active_bg
+                                } else if is_inspected {
+                                    pal.pl_selected_bg
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(12, 26, 36)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, 1.0, bg);
+                                }
+
+                                paint_star(
+                                    ui.painter(),
+                                    star_rect.center(),
+                                    5.5,
+                                    is_fav,
+                                    if is_fav {
+                                        pal.lcd_amber
+                                    } else if star_hovered {
+                                        pal.lcd_amber.gamma_multiply(0.75)
+                                    } else {
+                                        pal.text_muted.gamma_multiply(0.45)
+                                    },
+                                );
+
+                                let text_col = if is_playing {
+                                    Color32::WHITE
+                                } else if is_inspected {
+                                    Color32::from_rgb(165, 255, 200)
+                                } else {
+                                    pal.lcd_green
+                                };
+
+                                let prefix = if is_playing { "▶ " } else { "" };
+                                let left_text = format!("{prefix}{:>3}. {}", vis_row + 1, rb.name);
+                                let q_badge = rb.quality_badge();
+                                let meta_badge = match (rb.country_code.is_empty(), q_badge.is_empty()) {
+                                    (false, false) => format!("[{}] [{q_badge}]", rb.country_code),
+                                    (false, true) => format!("[{}]", rb.country_code),
+                                    (true, false) => format!("[{q_badge}]"),
+                                    (true, true) => String::new(),
+                                };
+                                let right_reserved = 158.0;
+
+                                let text_left_x = rect.left() + 22.0;
+                                let clip_left = Rect::from_min_max(
+                                    Pos2::new(text_left_x, rect.top()),
+                                    Pos2::new(
+                                        (rect.right() - right_reserved).max(text_left_x + 40.0),
+                                        rect.bottom(),
+                                    ),
+                                );
+                                ui.painter().with_clip_rect(clip_left).text(
+                                    Pos2::new(text_left_x, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    left_text,
+                                    FontId::monospace(11.5),
+                                    text_col,
+                                );
+
+                                if !meta_badge.is_empty() {
+                                    let badge_col = if rb.is_flac() {
+                                        pal.lcd_amber
+                                    } else if rb.bitrate >= 192 {
+                                        pal.lcd_green
+                                    } else {
+                                        pal.lcd_cyan
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(rect.right() - 26.0, rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        meta_badge,
+                                        FontId::monospace(9.5),
+                                        badge_col,
+                                    );
+                                }
+
+                                let (save_glyph, save_col) = if is_custom_saved {
+                                    if save_hovered {
+                                        ("×", pal.lcd_red)
+                                    } else {
+                                        ("●", pal.lcd_green)
+                                    }
+                                } else if is_saved {
+                                    ("●", pal.lcd_green.gamma_multiply(0.75))
+                                } else if save_hovered {
+                                    ("+", pal.lcd_amber)
+                                } else {
+                                    ("+", pal.lcd_cyan)
+                                };
+                                ui.painter().text(
+                                    save_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    save_glyph,
+                                    FontId::monospace(11.5),
+                                    save_col,
+                                );
+
+                                if clicked_star {
+                                    online_save_station = Some((rb.clone(), true));
+                                } else if clicked_save {
+                                    online_save_station = Some((rb.clone(), false));
+                                } else if resp.double_clicked() {
+                                    online_double_clicked_play = Some(vis_row);
+                                } else if resp.clicked() {
+                                    online_clicked_inspect = Some(vis_row);
+                                }
+
+                                if star_hovered {
+                                    resp.on_hover_text(s.tip_fav_star);
+                                } else if save_hovered {
+                                    resp.on_hover_text(if is_custom_saved {
+                                        s.radio_online_remove_tip
+                                    } else if is_saved {
+                                        s.radio_online_already_saved
+                                    } else {
+                                        s.radio_online_save_tip
+                                    });
+                                } else if !rb.tags.is_empty() {
+                                    resp.on_hover_text(format!("{} — {}", rb.name, rb.tags));
+                                }
+                            }
+                        });
+                    });
+
+                if let Some((rb, also_fav)) = online_save_station {
+                    self.save_online_radio_station(&rb, also_fav);
+                } else if let Some(idx) = online_double_clicked_play {
+                    self.play_online_radio_station(idx);
+                } else if let Some(idx) = online_clicked_inspect {
+                    self.radio_online_inspected_idx = Some(idx);
+                }
+                return;
+            }
+
             let mut clicked_inspect = None;
             let mut double_clicked_play = None;
             let mut toggled_favorite = None;
@@ -5447,6 +6149,7 @@ impl eframe::App for NanoAmpApp {
             || self.scanning
             || self.radio_syncing
             || self.radio_importing
+            || self.radio_online_searching
             || self.audio.is_buffering()
             || bars_settling
         {
