@@ -19,6 +19,11 @@ use crate::metadata::{
     read_track_summary, write_track_tags, EditableTags, TrackDetails, TrackSummary,
 };
 use crate::os_keys::{GlobalHotkeys, GlobalKeyEvent};
+use crate::single_instance::{OpenMode, SingleInstanceGuard};
+use crate::win_assoc::{
+    open_windows_default_apps, register_windows_integration, registration_status,
+    unregister_windows_integration, ContextMenuLabels, RegistrationStatus,
+};
 use crate::radio::{
     fetch_artwork_url, fetch_directory_with_subscriptions, fetch_live_track_artwork,
     fetch_lrclib_lyrics, format_local_timestamp, import_stations_from_url, is_playlist_list_url,
@@ -76,6 +81,33 @@ struct RadioHistoryEntry {
     time_hm: String,
     station_name: String,
     raw_title: String,
+}
+
+const MAX_UNDO_HISTORY: usize = 30;
+
+#[derive(Debug, Clone)]
+enum UndoEntry {
+    Radio {
+        custom_radios: Vec<RadioStation>,
+        favorite_radios: BTreeSet<String>,
+        radio_subscriptions: Vec<String>,
+        radio_directory: Vec<RadioStation>,
+    },
+    Playlist {
+        tracks: Vec<TrackSummary>,
+        sort_mode: SortMode,
+        favorites: BTreeSet<PathBuf>,
+        selected_paths: BTreeSet<PathBuf>,
+        selection_loop_active: bool,
+        play_queue: VecDeque<PathBuf>,
+    },
+}
+
+fn push_bounded_history(stack: &mut Vec<UndoEntry>, entry: UndoEntry) {
+    if stack.len() >= MAX_UNDO_HISTORY {
+        stack.remove(0);
+    }
+    stack.push(entry);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +170,22 @@ enum ScanMsg {
     Finished(usize),
 }
 
+struct ActiveScan {
+    rx: Receiver<ScanMsg>,
+    enqueue_in_queue: bool,
+    enqueued_count: usize,
+}
+
+fn context_menu_labels_for(s: &'static Strings) -> ContextMenuLabels {
+    ContextMenuLabels {
+        play_file: s.ctx_play_file.to_string(),
+        enqueue_file: s.ctx_enqueue_file.to_string(),
+        play_folder: s.ctx_play_folder.to_string(),
+        enqueue_folder: s.ctx_enqueue_folder.to_string(),
+        app_description: s.win_app_desc.to_string(),
+    }
+}
+
 pub struct NanoAmpApp {
     config: AppConfig,
     audio: AudioEngine,
@@ -160,10 +208,12 @@ pub struct NanoAmpApp {
     play_queue: VecDeque<PathBuf>,
 
     // Background folder scanner
-    scan_rx: Option<Receiver<ScanMsg>>,
+    scan_rxs: Vec<ActiveScan>,
     scanning: bool,
     scan_count: usize,
     active_folder: Option<PathBuf>,
+    pending_autoplay_first: bool,
+    last_external_play_at: Option<Instant>,
 
     // Internet Radio directory & live streaming state
     playlist_mode: PlaylistViewMode,
@@ -249,10 +299,18 @@ pub struct NanoAmpApp {
     ab_loop_b: Option<f32>,
     last_synced_lyric_idx: Option<usize>,
 
-    // Phase 2: Native Win32 Global Hotkeys & System Tray
+    // Phase 2: Native Win32 Global Hotkeys, System Tray, Single-Instance IPC & Windows Association
     hotkeys: GlobalHotkeys,
     tray: SystemTray,
     hidden_to_tray: bool,
+    single_instance: SingleInstanceGuard,
+    show_win_assoc_popup: bool,
+    win_assoc_status: RegistrationStatus,
+
+    // Multi-step Ctrl+Z / Ctrl+Y Undo-Redo stack for Playlist & Radio edits
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    muted: bool,
 }
 
 const FONT_UBUNTU_LIGHT_DEFLATE: &[u8] =
@@ -293,9 +351,12 @@ impl NanoAmpApp {
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         initial_paths: Vec<PathBuf>,
+        initial_open_mode: OpenMode,
+        single_instance: SingleInstanceGuard,
         screenshot_out: Option<PathBuf>,
     ) -> Self {
         install_compact_fonts(&cc.egui_ctx);
+        single_instance.attach_ctx(cc.egui_ctx.clone());
         ThemePalette::for_theme(config.theme)
             .with_opacity(config.opacity)
             .apply_to_ctx(&cc.egui_ctx);
@@ -336,9 +397,11 @@ impl NanoAmpApp {
             selection_anchor: None,
             selection_loop_active: false,
             play_queue: VecDeque::new(),
-            scan_rx: None,
+            scan_rxs: Vec::new(),
             scanning: false,
             scan_count: 0,
+            pending_autoplay_first: false,
+            last_external_play_at: None,
             playlist_mode: PlaylistViewMode::Files,
             radio_source_tab: RadioSourceTab::Curated,
             radio_directory,
@@ -417,12 +480,18 @@ impl NanoAmpApp {
             hotkeys,
             tray,
             hidden_to_tray: false,
+            single_instance,
+            show_win_assoc_popup: false,
+            win_assoc_status: registration_status(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            muted: false,
         };
 
         app.rebuild_radio_list();
 
         if !initial_paths.is_empty() {
-            app.ingest_paths(initial_paths, true);
+            app.open_external_paths(initial_paths, initial_open_mode, false);
         } else {
             if app.config.resume_on_startup {
                 if let Some(last_url) = app.config.last_radio_url.clone() {
@@ -527,6 +596,65 @@ impl NanoAmpApp {
         self.sync_window_height(ctx);
     }
 
+    fn open_external_paths(&mut self, paths: Vec<PathBuf>, mode: OpenMode, from_ipc: bool) {
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        if valid.is_empty() {
+            return;
+        }
+        self.playlist_mode = PlaylistViewMode::Files;
+
+        match mode {
+            OpenMode::Play => {
+                let now = Instant::now();
+                // Windows Explorer multi-file Enter spawns N processes within ~100–350 ms;
+                // coalesce rapid Play arrivals into the same playlist without restarting track 1.
+                let within_burst = from_ipc
+                    && self
+                        .last_external_play_at
+                        .map(|t| now.duration_since(t) < Duration::from_millis(450))
+                        .unwrap_or(false);
+                self.last_external_play_at = Some(now);
+                self.pending_resume_track = None;
+
+                if !within_burst {
+                    self.filter_query.clear();
+                    if self.config.favorites_only {
+                        self.config.favorites_only = false;
+                        self.mark_config_dirty();
+                    }
+                    self.clear_selection();
+                    self.selection_anchor = None;
+                    self.play_queue.clear();
+                    self.pending_autoplay_first = true;
+
+                    if let Some(first) = valid.first() {
+                        let is_dir = first.is_dir();
+                        let folder = if is_dir {
+                            Some(first.clone())
+                        } else {
+                            first.parent().map(|p| p.to_path_buf())
+                        };
+                        if let Some(dir) = folder {
+                            self.active_folder = Some(dir.clone());
+                            // Preserve user's saved music folder when double-clicking a stray file,
+                            // unless opening a folder explicitly or no folder was saved yet.
+                            if is_dir || self.config.last_folder.is_none() {
+                                self.config.last_folder = Some(dir);
+                                self.mark_config_dirty();
+                            }
+                        }
+                    }
+                    self.start_folder_scan_ex(valid, true, false);
+                } else {
+                    self.start_folder_scan_ex(valid, false, false);
+                }
+            }
+            OpenMode::Enqueue => {
+                self.start_folder_scan_ex(valid, false, true);
+            }
+        }
+    }
+
     fn ingest_paths(&mut self, paths: Vec<PathBuf>, replace: bool) {
         if paths.is_empty() {
             return;
@@ -547,7 +675,12 @@ impl NanoAmpApp {
     }
 
     fn start_folder_scan(&mut self, roots: Vec<PathBuf>, replace: bool) {
+        self.start_folder_scan_ex(roots, replace, false);
+    }
+
+    fn start_folder_scan_ex(&mut self, roots: Vec<PathBuf>, replace: bool, enqueue_in_queue: bool) {
         if replace {
+            self.scan_rxs.clear();
             self.audio.stop();
             self.tracks.clear();
             self.filtered_indices.clear();
@@ -556,12 +689,16 @@ impl NanoAmpApp {
             self.inspected_details = None;
             self.cover_texture = None;
             self.cover_path_loaded = None;
+            self.scan_count = 0;
         }
 
         let (tx, rx) = mpsc::channel();
-        self.scan_rx = Some(rx);
+        self.scan_rxs.push(ActiveScan {
+            rx,
+            enqueue_in_queue,
+            enqueued_count: 0,
+        });
         self.scanning = true;
-        self.scan_count = 0;
 
         std::thread::spawn(move || {
             let mut audio_files: Vec<PathBuf> = Vec::new();
@@ -594,35 +731,87 @@ impl NanoAmpApp {
     }
 
     fn poll_scanner(&mut self, ctx: &egui::Context) {
-        let mut added = false;
-        let mut finished_total = None;
+        if self.scan_rxs.is_empty() {
+            return;
+        }
 
-        if let Some(rx) = &self.scan_rx {
+        let mut added = false;
+        let mut first_new_idx: Option<usize> = None;
+        let mut finished_any = false;
+        let mut finished_total = 0usize;
+        let mut finished_enqueued = 0usize;
+        let mut finished_non_enqueue = false;
+
+        let mut idx = 0;
+        while idx < self.scan_rxs.len() {
+            let mut done = false;
             for _ in 0..32 {
-                match rx.try_recv() {
+                match self.scan_rxs[idx].rx.try_recv() {
                     Ok(ScanMsg::Track(summary)) => {
-                        if !self.tracks.iter().any(|t| t.path == summary.path) {
+                        let track_path = summary.path.clone();
+                        let pos = if let Some(existing) =
+                            self.tracks.iter().position(|t| t.path == track_path)
+                        {
+                            existing
+                        } else {
+                            let new_idx = self.tracks.len();
                             self.tracks.push(summary);
                             self.scan_count += 1;
                             added = true;
+                            new_idx
+                        };
+                        if first_new_idx.is_none() {
+                            first_new_idx = Some(pos);
+                        }
+                        if self.scan_rxs[idx].enqueue_in_queue
+                            && !self.play_queue.contains(&track_path)
+                        {
+                            self.play_queue.push_back(track_path);
+                            self.scan_rxs[idx].enqueued_count += 1;
                         }
                     }
                     Ok(ScanMsg::Finished(total)) => {
-                        finished_total = Some(total);
+                        finished_any = true;
+                        finished_total += total;
+                        if self.scan_rxs[idx].enqueue_in_queue {
+                            finished_enqueued += self.scan_rxs[idx].enqueued_count;
+                        } else {
+                            finished_non_enqueue = true;
+                        }
+                        done = true;
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        finished_total = Some(self.scan_count);
+                        finished_any = true;
+                        if self.scan_rxs[idx].enqueue_in_queue {
+                            finished_enqueued += self.scan_rxs[idx].enqueued_count;
+                        } else {
+                            finished_non_enqueue = true;
+                        }
+                        done = true;
                         break;
                     }
                 }
+            }
+            if done {
+                self.scan_rxs.remove(idx);
+            } else {
+                idx += 1;
             }
         }
 
         if added {
             self.rebuild_filtered_indices();
-            if self.inspected_idx.is_none() {
+            if self.pending_autoplay_first {
+                let target = first_new_idx
+                    .or_else(|| self.filtered_indices.first().copied())
+                    .or_else(|| (!self.tracks.is_empty()).then_some(0));
+                if let Some(play_i) = target {
+                    self.pending_autoplay_first = false;
+                    self.play_track(play_i, ctx);
+                }
+            } else if self.inspected_idx.is_none() {
                 if let Some(&first) = self.filtered_indices.first() {
                     self.inspect_track(first, ctx);
                 } else if !self.config.favorites_only && !self.tracks.is_empty() {
@@ -631,10 +820,21 @@ impl NanoAmpApp {
             }
         }
 
-        if let Some(total) = finished_total {
+        if finished_any && self.scan_rxs.is_empty() {
             self.scanning = false;
-            self.scan_rx = None;
             self.sort_tracks();
+
+            if self.pending_autoplay_first {
+                self.pending_autoplay_first = false;
+                if let Some(play_i) = self
+                    .filtered_indices
+                    .first()
+                    .copied()
+                    .or_else(|| (!self.tracks.is_empty()).then_some(0))
+                {
+                    self.play_track(play_i, ctx);
+                }
+            }
 
             // Phase 1.5: Restore last track paused at exact saved position on startup
             if let Some((resume_path, resume_secs)) = self.pending_resume_track.take() {
@@ -669,7 +869,17 @@ impl NanoAmpApp {
                 self.inspect_track(0, ctx);
             }
             let s = self.tr();
-            self.set_toast(format!("{} {total} {}", s.toast_loaded_prefix, s.tracks_word));
+            if finished_enqueued > 0 && !finished_non_enqueue {
+                self.set_toast(format!(
+                    "{} {finished_enqueued} {}",
+                    s.toast_enqueued_external, s.tracks_word
+                ));
+            } else if finished_total > 0 {
+                self.set_toast(format!(
+                    "{} {finished_total} {}",
+                    s.toast_loaded_prefix, s.tracks_word
+                ));
+            }
         }
     }
 
@@ -728,6 +938,113 @@ impl NanoAmpApp {
         self.rebuild_filtered_indices();
     }
 
+    fn snapshot_radio_undo(&self) -> UndoEntry {
+        UndoEntry::Radio {
+            custom_radios: self.config.custom_radios.clone(),
+            favorite_radios: self.config.favorite_radios.clone(),
+            radio_subscriptions: self.config.radio_subscriptions.clone(),
+            radio_directory: self.radio_directory.clone(),
+        }
+    }
+
+    fn snapshot_playlist_undo(&self) -> UndoEntry {
+        UndoEntry::Playlist {
+            tracks: self.tracks.clone(),
+            sort_mode: self.sort_mode,
+            favorites: self.config.favorites.clone(),
+            selected_paths: self.selected_paths.clone(),
+            selection_loop_active: self.selection_loop_active,
+            play_queue: self.play_queue.clone(),
+        }
+    }
+
+    fn push_radio_undo(&mut self) {
+        let snap = self.snapshot_radio_undo();
+        push_bounded_history(&mut self.undo_stack, snap);
+        self.redo_stack.clear();
+    }
+
+    fn push_playlist_undo(&mut self) {
+        let snap = self.snapshot_playlist_undo();
+        push_bounded_history(&mut self.undo_stack, snap);
+        self.redo_stack.clear();
+    }
+
+    fn apply_undo_entry(&mut self, entry: UndoEntry, ctx: &egui::Context) -> UndoEntry {
+        match entry {
+            UndoEntry::Radio {
+                custom_radios,
+                favorite_radios,
+                radio_subscriptions,
+                radio_directory,
+            } => {
+                let current = self.snapshot_radio_undo();
+                self.config.custom_radios = custom_radios;
+                self.config.favorite_radios = favorite_radios;
+                self.config.radio_subscriptions = radio_subscriptions;
+                self.radio_directory = radio_directory;
+                save_cached_directory(&self.radio_directory);
+                self.mark_config_dirty();
+                self.rebuild_radio_list();
+                current
+            }
+            UndoEntry::Playlist {
+                tracks,
+                sort_mode,
+                favorites,
+                selected_paths,
+                selection_loop_active,
+                play_queue,
+            } => {
+                let current = self.snapshot_playlist_undo();
+                let playing_path = self
+                    .playing_idx
+                    .and_then(|i| self.tracks.get(i))
+                    .map(|t| t.path.clone());
+                let inspected_path = self
+                    .inspected_idx
+                    .and_then(|i| self.tracks.get(i))
+                    .map(|t| t.path.clone());
+                self.tracks = tracks;
+                self.sort_mode = sort_mode;
+                self.config.favorites = favorites;
+                self.selected_paths = selected_paths;
+                self.selection_loop_active = selection_loop_active;
+                self.play_queue = play_queue;
+                self.mark_config_dirty();
+                self.reindex_after_playlist_mutation(playing_path, inspected_path);
+                if self.inspected_idx.is_none() {
+                    if let Some(&first) = self.filtered_indices.first() {
+                        self.inspect_track(first, ctx);
+                    }
+                }
+                current
+            }
+        }
+    }
+
+    fn perform_undo(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.undo_stack.pop() else {
+            let msg = self.tr().toast_nothing_to_undo;
+            self.set_toast(msg);
+            return;
+        };
+        let redo_snap = self.apply_undo_entry(entry, ctx);
+        push_bounded_history(&mut self.redo_stack, redo_snap);
+        let msg = self.tr().toast_undone;
+        self.set_toast(msg);
+    }
+
+    fn perform_redo(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.redo_stack.pop() else {
+            return;
+        };
+        let undo_snap = self.apply_undo_entry(entry, ctx);
+        push_bounded_history(&mut self.undo_stack, undo_snap);
+        let msg = self.tr().toast_redone;
+        self.set_toast(msg);
+    }
+
     fn remove_selected_or_inspected_tracks(&mut self, ctx: &egui::Context) {
         let targets: BTreeSet<PathBuf> = if !self.selected_paths.is_empty() {
             self.selected_paths.clone()
@@ -742,6 +1059,7 @@ impl NanoAmpApp {
         if targets.is_empty() {
             return;
         }
+        self.push_playlist_undo();
         let playing_path = self
             .playing_idx
             .and_then(|i| self.tracks.get(i))
@@ -792,7 +1110,10 @@ impl NanoAmpApp {
             .and_then(|i| self.tracks.get(i))
             .map(|t| t.path.clone());
 
+        let pre_snap = self.snapshot_playlist_undo();
         if playlist_move_items(&mut self.tracks, &target_paths, delta) {
+            push_bounded_history(&mut self.undo_stack, pre_snap);
+            self.redo_stack.clear();
             self.sort_mode = SortMode::Manual;
             self.reindex_after_playlist_mutation(playing_path, inspected_path);
         }
@@ -816,6 +1137,7 @@ impl NanoAmpApp {
         if self.tracks.len() < 2 {
             return;
         }
+        self.push_playlist_undo();
         let playing_path = self
             .playing_idx
             .and_then(|i| self.tracks.get(i))
@@ -841,6 +1163,7 @@ impl NanoAmpApp {
         if self.tracks.len() < 2 {
             return;
         }
+        self.push_playlist_undo();
         let playing_path = self
             .playing_idx
             .and_then(|i| self.tracks.get(i))
@@ -855,6 +1178,7 @@ impl NanoAmpApp {
     }
 
     fn dedup_playlist(&mut self) {
+        let pre_snap = self.snapshot_playlist_undo();
         let playing_path = self
             .playing_idx
             .and_then(|i| self.tracks.get(i))
@@ -864,12 +1188,17 @@ impl NanoAmpApp {
             .and_then(|i| self.tracks.get(i))
             .map(|t| t.path.clone());
         let removed = playlist_dedup(&mut self.tracks);
+        if removed > 0 {
+            push_bounded_history(&mut self.undo_stack, pre_snap);
+            self.redo_stack.clear();
+        }
         self.reindex_after_playlist_mutation(playing_path, inspected_path);
         let prefix = self.tr().pl_removed_prefix;
         self.set_toast(format!("{prefix} {removed}"));
     }
 
     fn remove_missing_playlist_files(&mut self) {
+        let pre_snap = self.snapshot_playlist_undo();
         let playing_path = self
             .playing_idx
             .and_then(|i| self.tracks.get(i))
@@ -881,6 +1210,10 @@ impl NanoAmpApp {
         let before = self.tracks.len();
         self.tracks.retain(|t| t.path.exists());
         let removed = before.saturating_sub(self.tracks.len());
+        if removed > 0 {
+            push_bounded_history(&mut self.undo_stack, pre_snap);
+            self.redo_stack.clear();
+        }
         self.reindex_after_playlist_mutation(playing_path, inspected_path);
         let prefix = self.tr().pl_removed_prefix;
         self.set_toast(format!("{prefix} {removed}"));
@@ -913,6 +1246,7 @@ impl NanoAmpApp {
             return;
         };
         let path = track.path.clone();
+        self.push_playlist_undo();
         if !self.config.favorites.remove(&path) {
             self.config.favorites.insert(path);
         }
@@ -1074,6 +1408,7 @@ impl NanoAmpApp {
             return;
         };
         let url = st.url.clone();
+        self.push_radio_undo();
         if !self.config.favorite_radios.remove(&url) {
             self.config.favorite_radios.insert(url);
         }
@@ -1190,6 +1525,9 @@ impl NanoAmpApp {
             return;
         }
 
+        if !already_in_list || also_favorite {
+            self.push_radio_undo();
+        }
         if !already_in_list {
             let station = rb.to_radio_station();
             if !is_custom_saved {
@@ -1236,6 +1574,7 @@ impl NanoAmpApp {
         }
         if let Some(active) = self.active_online_radio.clone() {
             let url = active.url.clone();
+            self.push_radio_undo();
             if !self.radio_all.iter().any(|s| s.url == url)
                 && !self.config.custom_radios.iter().any(|c| c.url == url)
             {
@@ -1443,6 +1782,11 @@ impl NanoAmpApp {
     }
 
     fn remove_custom_radio(&mut self, url: &str) {
+        if self.config.custom_radios.iter().any(|s| s.url == url)
+            || self.config.favorite_radios.contains(url)
+        {
+            self.push_radio_undo();
+        }
         self.config.custom_radios.retain(|s| s.url != url);
         self.config.favorite_radios.remove(url);
         self.mark_config_dirty();
@@ -1544,6 +1888,7 @@ impl NanoAmpApp {
                     Ok(new_stations) => {
                         let added_count = new_stations.len();
                         let first_url = new_stations.first().map(|s| s.url.clone());
+                        self.push_radio_undo();
                         if is_list && added_count > 1 {
                             // Subscribe external playlist URL so `↻ SYNC` refreshes it automatically
                             if !self
@@ -2015,7 +2360,7 @@ impl NanoAmpApp {
 
     fn cancel_sleep_timer(&mut self) {
         self.sleep_timer = None;
-        self.dsp.set_volume(self.config.volume);
+        self.apply_effective_volume();
     }
 
     fn save_resume_state(&mut self) {
@@ -2249,20 +2594,74 @@ impl NanoAmpApp {
         self.play_track(prev, ctx);
     }
 
+    fn effective_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.config.volume
+        }
+    }
+
+    fn apply_effective_volume(&self) {
+        self.dsp.set_volume(self.effective_volume());
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.apply_effective_volume();
+        let msg = if self.muted {
+            self.tr().toast_muted
+        } else {
+            self.tr().toast_unmuted
+        };
+        self.set_toast(msg);
+    }
+
+    fn pause_active_playback(&mut self) {
+        if self.audio.is_live_stream() {
+            if self.audio.is_recording() {
+                // Keep LiveRadioFeed alive while ● REC is running; mute only speaker output
+                self.audio.pause();
+                let msg = self.tr().rec_pause_muted;
+                self.set_toast(msg);
+            } else {
+                // Smart Pause: disconnect idle live radio stream (zero bandwidth / no cover updates)
+                self.audio.stop();
+            }
+        } else {
+            self.audio.pause();
+        }
+    }
+
     fn toggle_play_pause(&mut self, ctx: &egui::Context) {
         match self.audio.state() {
-            PlaybackState::Playing => self.audio.pause(),
+            PlaybackState::Playing => self.pause_active_playback(),
             PlaybackState::Paused => self.audio.resume(),
             PlaybackState::Stopped => {
                 if self.playlist_mode == PlaylistViewMode::Radio {
-                    if self.radio_source_tab == RadioSourceTab::Online
+                    if let Some(st) = self.active_online_radio.clone() {
+                        self.sync_active_recorder_settings();
+                        match self.audio.play_stream(&st) {
+                            Ok(()) => {
+                                self.set_toast(format!("{} {}", self.tr().radio_buffering, st.name));
+                            }
+                            Err(err) => self.set_toast(err),
+                        }
+                    } else if let Some(idx) = self
+                        .playing_radio_idx
+                        .filter(|i| {
+                            !self.config.radio_favorites_only
+                                || self.radio_filtered_indices.contains(i)
+                        })
+                    {
+                        self.play_radio_station(idx);
+                    } else if self.radio_source_tab == RadioSourceTab::Online
                         && !self.radio_online_results.is_empty()
                     {
                         let idx = self.radio_online_inspected_idx.unwrap_or(0);
                         self.play_online_radio_station(idx);
                     } else if let Some(idx) = self
-                        .playing_radio_idx
-                        .or(self.inspected_radio_idx)
+                        .inspected_radio_idx
                         .filter(|i| {
                             !self.config.radio_favorites_only
                                 || self.radio_filtered_indices.contains(i)
@@ -2448,8 +2847,22 @@ impl NanoAmpApp {
         let mut ab_set_b = false;
         let mut ab_clear = false;
         let mut toggle_sleep_key = false;
+        let mut toggle_mute_key = false;
+        let mut undo_key = false;
+        let mut redo_key = false;
 
         ctx.input(|i| {
+            if i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Z) {
+                if i.modifiers.shift {
+                    redo_key = true;
+                } else {
+                    undo_key = true;
+                }
+            }
+            if i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::Y)
+            {
+                redo_key = true;
+            }
             if i.key_pressed(Key::Space) {
                 play_pause = true;
             }
@@ -2503,6 +2916,9 @@ impl NanoAmpApp {
             }
             if i.key_pressed(Key::F) && !i.modifiers.any() {
                 toggle_fav_key = true;
+            }
+            if i.key_pressed(Key::M) && !i.modifiers.any() {
+                toggle_mute_key = true;
             }
             if i.key_pressed(Key::Q) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command
             {
@@ -2573,9 +2989,13 @@ impl NanoAmpApp {
             self.seek_relative(seek_delta);
         }
         if vol_delta != 0.0 {
+            self.muted = false;
             self.config.volume = (self.config.volume + vol_delta).clamp(0.0, 1.0);
-            self.dsp.set_volume(self.config.volume);
+            self.apply_effective_volume();
             self.mark_config_dirty();
+        }
+        if toggle_mute_key {
+            self.toggle_mute();
         }
         if opacity_delta != 0.0 {
             self.config.opacity = (self.config.opacity + opacity_delta).clamp(0.0, 1.0);
@@ -2633,8 +3053,12 @@ impl NanoAmpApp {
             }
         }
         if clear_sel_key {
-            if self.show_sleep_popup {
+            if self.show_win_assoc_popup {
+                self.show_win_assoc_popup = false;
+                self.auto_fit_frames = 3;
+            } else if self.show_sleep_popup {
                 self.show_sleep_popup = false;
+                self.auto_fit_frames = 3;
             } else if !self.selected_paths.is_empty() {
                 self.clear_selection();
             }
@@ -2663,6 +3087,11 @@ impl NanoAmpApp {
         }
         if toggle_sleep_key {
             self.show_sleep_popup = !self.show_sleep_popup;
+        }
+        if undo_key {
+            self.perform_undo(ctx);
+        } else if redo_key {
+            self.perform_redo(ctx);
         }
         if toggle_ontop {
             self.config.always_on_top = !self.config.always_on_top;
@@ -2701,6 +3130,7 @@ impl NanoAmpApp {
     /// Classic Winamp Windowshade single-row compact bar (draggable borderless)!
     fn request_instant_close(&mut self, ctx: &egui::Context) {
         self.save_resume_state();
+        self.single_instance.shutdown();
         self.hotkeys.shutdown();
         self.tray.shutdown();
         self.audio.stop();
@@ -2931,6 +3361,32 @@ impl NanoAmpApp {
                     self.config.global_hotkeys_enabled = !self.config.global_hotkeys_enabled;
                     self.hotkeys.set_enabled(self.config.global_hotkeys_enabled);
                     self.mark_config_dirty();
+                }
+                if cfg!(target_os = "windows") {
+                    let reg_ok = self.win_assoc_status == RegistrationStatus::RegisteredCurrentExe;
+                    let reg_moved =
+                        self.win_assoc_status == RegistrationStatus::RegisteredOtherPath;
+                    let reg_col = if reg_moved {
+                        pal.lcd_amber
+                    } else {
+                        pal.lcd_green
+                    };
+                    if led_toggle_pill(
+                        ui,
+                        "DEF",
+                        reg_ok || reg_moved || self.show_win_assoc_popup,
+                        reg_col,
+                        pal,
+                    )
+                    .on_hover_text(s.win_assoc_tip)
+                    .clicked()
+                    {
+                        self.show_win_assoc_popup = !self.show_win_assoc_popup;
+                        if self.show_win_assoc_popup {
+                            self.win_assoc_status = registration_status();
+                        }
+                        self.auto_fit_frames = 3;
+                    }
                 }
 
                 // Compact 10-language selector
@@ -3348,23 +3804,28 @@ impl NanoAmpApp {
                     ui.add_space(5.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("VOL")
-                                .font(FontId::monospace(10.0))
-                                .color(pal.text_muted),
-                        );
-                        let vol_w = (middle_w * 0.32).max(80.0);
+                        let mute_lbl = if self.muted { "MUTE" } else { "VOL" };
+                        if led_toggle_pill(ui, mute_lbl, self.muted, pal.lcd_red, pal)
+                            .on_hover_text(s.tip_mute)
+                            .clicked()
+                        {
+                            self.toggle_mute();
+                        }
+                        let vol_w = (middle_w * 0.30).max(76.0);
                         if winamp_volume_bar(ui, &mut self.config.volume, vol_w, pal) {
-                            self.dsp.set_volume(self.config.volume);
+                            self.muted = false;
+                            self.apply_effective_volume();
                             self.mark_config_dirty();
                         }
+                        let vol_pct_txt = if self.muted {
+                            "  0%".to_string()
+                        } else {
+                            format!("{:>3}%", (self.config.volume * 100.0).round() as i32)
+                        };
                         ui.label(
-                            RichText::new(format!(
-                                "{:>3}%",
-                                (self.config.volume * 100.0).round() as i32
-                            ))
-                            .font(FontId::monospace(10.0))
-                            .color(pal.lcd_green),
+                            RichText::new(vol_pct_txt)
+                                .font(FontId::monospace(10.0))
+                                .color(if self.muted { pal.lcd_red } else { pal.lcd_green }),
                         );
 
                         ui.add_space(6.0);
@@ -3580,7 +4041,7 @@ impl NanoAmpApp {
                     .clicked()
                 {
                     if state == PlaybackState::Playing {
-                        self.audio.pause();
+                        self.pause_active_playback();
                     } else if state == PlaybackState::Paused {
                         self.audio.resume();
                     }
@@ -3752,42 +4213,33 @@ impl NanoAmpApp {
                     .inner_margin(Margin::symmetric(6, 4))
                     .corner_radius(CornerRadius::same(2))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(
                                 RichText::new("ZZZ:")
                                     .font(FontId::monospace(10.0))
                                     .color(pal.lcd_amber)
                                     .strong(),
                             );
-                            for &mins in &[15u32, 30, 45, 60] {
-                                if bevel_button(ui, &format!("{mins}m"), 34.0, false, pal).clicked()
-                                {
-                                    self.config.sleep_timer_mins = mins;
-                                    self.sleep_timer = Some((
-                                        SleepTimerMode::AfterMinutes(
-                                            Instant::now() + Duration::from_secs(u64::from(mins) * 60),
-                                        ),
-                                        self.sleep_action_pref,
-                                    ));
-                                    self.show_sleep_popup = false;
-                                    self.mark_config_dirty();
-                                }
-                            }
-                            let mut custom_m = self.config.sleep_timer_mins.clamp(1, 720);
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut custom_m)
-                                        .range(1..=720)
-                                        .suffix("m")
-                                        .speed(1),
-                                )
-                                .changed()
-                            {
-                                self.config.sleep_timer_mins = custom_m;
+
+                            let mut mins_val = self.config.sleep_timer_mins.clamp(5, 180);
+                            ui.spacing_mut().slider_width = 112.0;
+                            let slider_resp = ui.add(
+                                egui::Slider::new(&mut mins_val, 5..=180)
+                                    .step_by(5.0)
+                                    .show_value(false),
+                            );
+                            if slider_resp.changed() {
+                                self.config.sleep_timer_mins = mins_val;
                                 self.mark_config_dirty();
                             }
-                            if bevel_button(ui, "SET", 32.0, false, pal).clicked() {
+                            ui.label(
+                                RichText::new(format!("{mins_val:>3}m"))
+                                    .font(FontId::monospace(10.0))
+                                    .color(pal.lcd_green),
+                            );
+
+                            if bevel_button(ui, "SET", 34.0, false, pal).clicked() {
                                 let mins = self.config.sleep_timer_mins.clamp(1, 720);
                                 self.sleep_timer = Some((
                                     SleepTimerMode::AfterMinutes(
@@ -3797,44 +4249,153 @@ impl NanoAmpApp {
                                 ));
                                 self.show_sleep_popup = false;
                             }
-                            if bevel_button(ui, s.sleep_end_of_track, 84.0, false, pal).clicked() {
+
+                            let eot_w = (s.sleep_end_of_track.chars().count() as f32 * 6.4 + 14.0)
+                                .max(76.0);
+                            if bevel_button(ui, s.sleep_end_of_track, eot_w, false, pal).clicked() {
                                 self.sleep_timer =
                                     Some((SleepTimerMode::EndOfTrack, self.sleep_action_pref));
                                 self.show_sleep_popup = false;
                             }
 
                             let stop_sel = self.sleep_action_pref == SleepTimerAction::StopPlayback;
-                            if led_toggle_pill(ui, s.sleep_action_stop, stop_sel, pal.lcd_green, pal)
+                            let (act_lbl, act_col) = if stop_sel {
+                                (s.sleep_action_stop, pal.lcd_green)
+                            } else {
+                                (s.sleep_action_close, pal.lcd_red)
+                            };
+                            if led_toggle_pill(ui, act_lbl, true, act_col, pal)
+                                .on_hover_text(format!(
+                                    "{} / {}",
+                                    s.sleep_action_stop, s.sleep_action_close
+                                ))
                                 .clicked()
                             {
-                                self.sleep_action_pref = SleepTimerAction::StopPlayback;
-                                if let Some((mode, _)) = self.sleep_timer {
-                                    self.sleep_timer = Some((mode, self.sleep_action_pref));
-                                }
-                            }
-                            if led_toggle_pill(
-                                ui,
-                                s.sleep_action_close,
-                                !stop_sel,
-                                pal.lcd_red,
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                self.sleep_action_pref = SleepTimerAction::CloseApp;
+                                self.sleep_action_pref = if stop_sel {
+                                    SleepTimerAction::CloseApp
+                                } else {
+                                    SleepTimerAction::StopPlayback
+                                };
                                 if let Some((mode, _)) = self.sleep_timer {
                                     self.sleep_timer = Some((mode, self.sleep_action_pref));
                                 }
                             }
 
-                            if self.sleep_timer.is_some()
-                                && bevel_button(ui, s.sleep_cancel, 82.0, false, pal).clicked()
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if bevel_button(ui, "×", 20.0, false, pal).clicked() {
+                                    self.show_sleep_popup = false;
+                                }
+                                if self.sleep_timer.is_some() {
+                                    let cancel_w =
+                                        (s.sleep_cancel.chars().count() as f32 * 6.4 + 16.0)
+                                            .max(88.0);
+                                    if bevel_button(ui, s.sleep_cancel, cancel_w, false, pal)
+                                        .clicked()
+                                    {
+                                        self.cancel_sleep_timer();
+                                        self.show_sleep_popup = false;
+                                    }
+                                }
+                            });
+                        });
+                    });
+            }
+
+            // Optional inline Windows Default Audio Player & Explorer context menu strip
+            if cfg!(target_os = "windows") && self.show_win_assoc_popup {
+                ui.add_space(4.0);
+                let (st_text, st_col) = match self.win_assoc_status {
+                    RegistrationStatus::RegisteredCurrentExe => {
+                        (s.win_assoc_status_ok, pal.lcd_green)
+                    }
+                    RegistrationStatus::RegisteredOtherPath => {
+                        (s.win_assoc_status_moved, pal.lcd_amber)
+                    }
+                    RegistrationStatus::NotRegistered => (s.win_assoc_status_none, pal.text_muted),
+                };
+                Frame::new()
+                    .fill(pal.lcd_bg)
+                    .stroke(Stroke::new(1.0_f32, st_col.gamma_multiply(0.75)))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .corner_radius(CornerRadius::same(2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(s.win_assoc_title)
+                                    .font(FontId::monospace(10.0))
+                                    .color(pal.lcd_cyan)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!("•  {st_text}"))
+                                    .font(FontId::monospace(9.5))
+                                    .color(st_col),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if bevel_button(ui, "×", 20.0, false, pal).clicked() {
+                                    self.show_win_assoc_popup = false;
+                                    self.auto_fit_frames = 3;
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(s.win_assoc_desc)
+                                .font(FontId::proportional(10.5))
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let reg_w = (s.win_assoc_btn_register.chars().count() as f32 * 6.5
+                                + 18.0)
+                                .max(170.0);
+                            if bevel_button(ui, s.win_assoc_btn_register, reg_w, false, pal)
+                                .clicked()
                             {
-                                self.cancel_sleep_timer();
-                                self.show_sleep_popup = false;
+                                let labels = context_menu_labels_for(s);
+                                match register_windows_integration(&labels) {
+                                    Ok(()) => {
+                                        self.win_assoc_status = registration_status();
+                                        open_windows_default_apps();
+                                        self.set_toast(s.win_assoc_toast_ok);
+                                    }
+                                    Err(err) => self.set_toast(err),
+                                }
                             }
-                            if bevel_button(ui, "×", 20.0, false, pal).clicked() {
-                                self.show_sleep_popup = false;
+                            if self.win_assoc_status == RegistrationStatus::RegisteredCurrentExe {
+                                let open_w = (s.win_assoc_btn_open_settings.chars().count() as f32
+                                    * 6.5
+                                    + 18.0)
+                                    .max(150.0);
+                                if bevel_button(
+                                    ui,
+                                    s.win_assoc_btn_open_settings,
+                                    open_w,
+                                    false,
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    open_windows_default_apps();
+                                }
+                            }
+                            if self.win_assoc_status != RegistrationStatus::NotRegistered {
+                                let rem_w = (s.win_assoc_btn_unregister.chars().count() as f32
+                                    * 6.5
+                                    + 18.0)
+                                    .max(120.0);
+                                if bevel_button(ui, s.win_assoc_btn_unregister, rem_w, false, pal)
+                                    .clicked()
+                                {
+                                    match unregister_windows_integration() {
+                                        Ok(()) => {
+                                            self.win_assoc_status = registration_status();
+                                            self.set_toast(s.win_assoc_toast_removed);
+                                        }
+                                        Err(err) => self.set_toast(err),
+                                    }
+                                }
                             }
                         });
                     });
@@ -4898,6 +5459,9 @@ impl NanoAmpApp {
                 pal,
                 |ui| {
                     if bevel_button(ui, s.btn_clear, 54.0, false, pal).clicked() {
+                        if !self.tracks.is_empty() {
+                            self.push_playlist_undo();
+                        }
                         self.audio.stop();
                         self.tracks.clear();
                         self.filtered_indices.clear();
@@ -4935,6 +5499,12 @@ impl NanoAmpApp {
                             if ui.selectable_label(false, s.pl_misc_select_all).clicked() {
                                 misc_action = Some(5);
                             }
+                            if cfg!(target_os = "windows") {
+                                ui.separator();
+                                if ui.selectable_label(false, s.pl_misc_win_assoc).clicked() {
+                                    misc_action = Some(6);
+                                }
+                            }
                         });
                     if bevel_button(ui, s.btn_save_m3u, 46.0, false, pal).clicked() {
                         self.save_m3u8_dialog();
@@ -4968,6 +5538,11 @@ impl NanoAmpApp {
                 Some(3) => self.dedup_playlist(),
                 Some(4) => self.remove_missing_playlist_files(),
                 Some(5) => self.select_all_visible_tracks(),
+                Some(6) => {
+                    self.show_win_assoc_popup = true;
+                    self.win_assoc_status = registration_status();
+                    self.auto_fit_frames = 3;
+                }
                 _ => {}
             }
 
@@ -6122,6 +6697,7 @@ impl NanoAmpApp {
                         }
                     });
                     if let Some(rm) = remove_sub {
+                        self.push_radio_undo();
                         self.config.radio_subscriptions.retain(|u| u != &rm);
                         self.mark_config_dirty();
                         let msg = s.radio_sub_removed;
@@ -6674,6 +7250,7 @@ impl eframe::App for NanoAmpApp {
         let ctx = &ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_resume_state();
+            self.single_instance.shutdown();
             self.hotkeys.shutdown();
             self.tray.shutdown();
             self.audio.stop();
@@ -6681,6 +7258,23 @@ impl eframe::App for NanoAmpApp {
             self.config_dirty = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             return;
+        }
+
+        // Single-instance IPC: handle files/folders opened from Windows Explorer or CLI
+        for incoming in self.single_instance.poll() {
+            let should_focus = incoming.paths.is_empty() || incoming.mode == OpenMode::Play;
+            if should_focus {
+                if self.hidden_to_tray {
+                    self.restore_from_tray(ctx);
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+            if !incoming.paths.is_empty() {
+                self.open_external_paths(incoming.paths, incoming.mode, true);
+            }
         }
 
         // Phase 2.1: Poll native Win32 Global Media Keys & Hotkeys
@@ -6780,7 +7374,7 @@ impl eframe::App for NanoAmpApp {
         if self.audio.is_finished() {
             if let Some((SleepTimerMode::EndOfTrack, action)) = self.sleep_timer {
                 self.sleep_timer = None;
-                self.dsp.set_volume(self.config.volume);
+                self.apply_effective_volume();
                 match action {
                     SleepTimerAction::StopPlayback => self.audio.stop(),
                     SleepTimerAction::CloseApp => {
@@ -6798,7 +7392,7 @@ impl eframe::App for NanoAmpApp {
             let now_st = Instant::now();
             if now_st >= deadline {
                 self.sleep_timer = None;
-                self.dsp.set_volume(self.config.volume);
+                self.apply_effective_volume();
                 match action {
                     SleepTimerAction::StopPlayback => {
                         self.audio.stop();
@@ -6813,7 +7407,7 @@ impl eframe::App for NanoAmpApp {
                 let rem_secs = deadline.duration_since(now_st).as_secs_f32();
                 if rem_secs <= 10.0 {
                     let fade = (rem_secs / 10.0).clamp(0.0, 1.0);
-                    self.dsp.set_volume(self.config.volume * fade);
+                    self.dsp.set_volume(self.effective_volume() * fade);
                 }
             }
         }
@@ -6948,6 +7542,7 @@ impl eframe::App for NanoAmpApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_resume_state();
+        self.single_instance.shutdown();
         self.hotkeys.shutdown();
         self.tray.shutdown();
         self.audio.stop();
@@ -8462,6 +9057,37 @@ mod tests {
         assert_eq!(
             list.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>(),
             vec!["a.mp3", "b.mp3", "c.mp3"]
+        );
+    }
+
+    #[test]
+    fn undo_history_caps_at_max_and_preserves_lifo_order() {
+        let mut stack: Vec<UndoEntry> = Vec::new();
+        for i in 0..(MAX_UNDO_HISTORY + 5) {
+            push_bounded_history(
+                &mut stack,
+                UndoEntry::Radio {
+                    custom_radios: vec![RadioStation {
+                        name: format!("Station {i}"),
+                        url: format!("https://s{i}.example/live.mp3"),
+                        genre: "Test".to_string(),
+                        homepage: None,
+                        favicon: None,
+                        custom: true,
+                    }],
+                    favorite_radios: BTreeSet::new(),
+                    radio_subscriptions: Vec::new(),
+                    radio_directory: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(stack.len(), MAX_UNDO_HISTORY);
+        let UndoEntry::Radio { custom_radios, .. } = stack.pop().unwrap() else {
+            panic!("Expected Radio undo entry");
+        };
+        assert_eq!(
+            custom_radios[0].name,
+            format!("Station {}", MAX_UNDO_HISTORY + 4)
         );
     }
 }

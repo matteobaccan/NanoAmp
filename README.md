@@ -115,6 +115,7 @@ You can also drag and drop any folder, audio file, or `.m3u`/`.m3u8` playlist di
 | `Z` / `B` | Previous / Next track (or radio station in Radio mode) |
 | `←` / `→` | Seek ±5 seconds |
 | `↑` / `↓` | Volume ±5% |
+| `M` | **Mute / Unmute** audio (also clickable `VOL` / `MUTE` pill on the deck) |
 | `Alt + ↑` / `Alt + ↓` | Window transparency / opacity (`0%` – `100%`) |
 | `J` | **Jump to File** (opens Playlist & focuses instant filter) |
 | `Q` / `Shift + Q` | Enqueue/dequeue track(s) in Winamp **Playback Queue** / clear queue |
@@ -129,6 +130,7 @@ You can also drag and drop any folder, audio file, or `.m3u`/`.m3u8` playlist di
 | `Alt + E` | Toggle Playlist Editor (`PL`) |
 | `Alt + 3` | Open inline ID3 / Metadata Tag Editor |
 | `Delete` | Remove selected/inspected track(s) from Playlist (never deletes from disk) |
+| `Ctrl + Z` / `Ctrl + Y` | **Undo / Redo** (up to 30 steps) for Playlist & Radio edits (add, save, remove, favorite, reorder, clear) |
 | `Ctrl + ↑` / `Ctrl + ↓` | Move selected track(s) up/down in Playlist (manual order) |
 | `Ctrl + Shift + A` | Select all visible tracks in Playlist |
 | `[` / `]` / `\` | Set **A-B Loop** start (`A`), end (`B`), or clear (`\`) |
