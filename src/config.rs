@@ -148,6 +148,8 @@ pub struct AppConfig {
     pub last_radio_url: Option<String>,
     pub replay_gain_enabled: bool,
     pub playback_speed: f32,
+    /// Size of the whole UI (1.0 = 100%), see `ui_scale::PRESETS`.
+    pub ui_scale: f32,
 }
 
 impl Default for AppConfig {
@@ -160,7 +162,7 @@ impl Default for AppConfig {
             repeat: RepeatMode::Off,
             show_eq: false,
             show_playlist: true,
-            show_prompt: true,
+            show_prompt: false,
             eq_enabled: false,
             eq_preamp_db: 0.0,
             eq_bands_db: [0.0; 10],
@@ -197,6 +199,7 @@ impl Default for AppConfig {
             last_radio_url: None,
             replay_gain_enabled: false,
             playback_speed: 1.0,
+            ui_scale: crate::ui_scale::DEFAULT_SCALE,
         }
     }
 }
@@ -344,6 +347,17 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_default_window_keeps_saved_panels() {
+        assert_eq!(AppConfig::default().initial_window_height(), 462.0);
+
+        // A config saved before `ui_scale` existed keeps its panels and gets 100%
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"show_prompt": true, "show_playlist": true}"#).unwrap();
+        assert!(cfg.show_prompt);
+        assert_eq!(cfg.ui_scale, 1.0);
+    }
 
     #[test]
     fn per_station_radio_split_mode_overrides() {

@@ -173,6 +173,7 @@ pub struct Strings {
     pub tip_pl: &'static str,
     pub tip_ontop: &'static str,
     pub tip_shade: &'static str,
+    pub tip_scale: &'static str,
     pub tip_clock: &'static str,
     pub tip_visualizer: &'static str,
     pub tip_cover: &'static str,
@@ -390,6 +391,7 @@ static EN: Strings = Strings {
     tip_pl: "Playlist Editor (Alt+E)",
     tip_ontop: "Always on Top (Ctrl+A)",
     tip_shade: "Windowshade compact mode (Ctrl+W)",
+    tip_scale: "UI size (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Click to toggle elapsed / remaining time",
     tip_visualizer: "Click: Spectrum / Oscilloscope / Off • Double-click: show/hide time",
     tip_cover: "Embedded artwork — click to toggle Prompt & Tag panel",
@@ -592,6 +594,7 @@ static IT: Strings = Strings {
     tip_pl: "Playlist (Alt+E)",
     tip_ontop: "Sempre in primo piano (Ctrl+A)",
     tip_shade: "Modalità compatta Windowshade (Ctrl+W)",
+    tip_scale: "Dimensione interfaccia (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Clicca per alternare tempo trascorso / rimanente",
     tip_visualizer: "Click: Spettro / Oscilloscopio / Off • Doppio click: mostra/nascondi tempo",
     tip_cover: "Copertina incorporata — clicca per aprire/chiudere Prompt & Tag",
@@ -794,6 +797,7 @@ static ES: Strings = Strings {
     tip_pl: "Lista de reproducción (Alt+E)",
     tip_ontop: "Siempre visible (Ctrl+A)",
     tip_shade: "Modo compacto Windowshade (Ctrl+W)",
+    tip_scale: "Tamaño de la interfaz (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Haz clic para alternar tiempo transcurrido / restante",
     tip_visualizer: "Haz clic para cambiar visualizador (Espectro / Osciloscopio / Off)",
     tip_cover: "Carátula incrustada — clic para abrir/cerrar Prompt y Etiquetas",
@@ -996,6 +1000,7 @@ static FR: Strings = Strings {
     tip_pl: "Liste de lecture (Alt+E)",
     tip_ontop: "Toujours au premier plan (Ctrl+A)",
     tip_shade: "Mode compact Windowshade (Ctrl+W)",
+    tip_scale: "Taille de l'interface (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Cliquer pour basculer temps écoulé / restant",
     tip_visualizer: "Cliquer pour changer de visualiseur (Spectre / Oscilloscope / Off)",
     tip_cover: "Pochette intégrée — cliquer pour afficher/masquer Prompt & Tags",
@@ -1198,6 +1203,7 @@ static DE: Strings = Strings {
     tip_pl: "Wiedergabeliste (Alt+E)",
     tip_ontop: "Immer im Vordergrund (Ctrl+A)",
     tip_shade: "Kompaktmodus Windowshade (Ctrl+W)",
+    tip_scale: "Größe der Oberfläche (Strg + / Strg - / Strg 0)",
     tip_clock: "Klicken für abgelaufene / verbleibende Zeit",
     tip_visualizer: "Klicken zum Wechseln (Spektrum / Oszilloskop / Aus)",
     tip_cover: "Eingebettetes Cover — Klick für Prompt & Tags",
@@ -1400,6 +1406,7 @@ static PT: Strings = Strings {
     tip_pl: "Lista de reprodução (Alt+E)",
     tip_ontop: "Sempre no topo (Ctrl+A)",
     tip_shade: "Modo compacto Windowshade (Ctrl+W)",
+    tip_scale: "Tamanho da interface (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Clique para alternar tempo decorrido / restante",
     tip_visualizer: "Clique para alternar visualizador (Espectro / Osciloscópio / Off)",
     tip_cover: "Capa incorporada — clique para abrir/fechar Prompt e Tags",
@@ -1602,6 +1609,7 @@ static NL: Strings = Strings {
     tip_pl: "Afspeellijst (Alt+E)",
     tip_ontop: "Altijd op voorgrond (Ctrl+A)",
     tip_shade: "Compacte Windowshade-modus (Ctrl+W)",
+    tip_scale: "Grootte van de interface (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Klik voor verstreken / resterende tijd",
     tip_visualizer: "Klik om visualisatie te wisselen (Spectrum / Oscilloscoop / Uit)",
     tip_cover: "Ingebedde hoes — klik voor Prompt & Tags",
@@ -1804,6 +1812,7 @@ static PL: Strings = Strings {
     tip_pl: "Lista odtwarzania (Alt+E)",
     tip_ontop: "Zawsze na wierzchu (Ctrl+A)",
     tip_shade: "Tryb kompaktowy Windowshade (Ctrl+W)",
+    tip_scale: "Rozmiar interfejsu (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Kliknij, aby przełączyć czas upływający / pozostały",
     tip_visualizer: "Kliknij, aby zmienić wizualizator (Spektrum / Oscyloskop / Wył.)",
     tip_cover: "Okładka w pliku — kliknij, aby otworzyć Prompt i Tagi",
@@ -2006,6 +2015,7 @@ static TR: Strings = Strings {
     tip_pl: "Çalma Listesi (Alt+E)",
     tip_ontop: "Her zaman üstte (Ctrl+A)",
     tip_shade: "Kompakt Windowshade modu (Ctrl+W)",
+    tip_scale: "Arayüz boyutu (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Geçen / kalan süreyi değiştirmek için tıklayın",
     tip_visualizer: "Görselleştiriciyi değiştir (Spektrum / Osiloskop / Kapalı)",
     tip_cover: "Gömülü kapak — Prompt ve Etiketler için tıklayın",
@@ -2208,6 +2218,7 @@ static RU: Strings = Strings {
     tip_pl: "Плейлист (Alt+E)",
     tip_ontop: "Поверх всех окон (Ctrl+A)",
     tip_shade: "Компактный режим Windowshade (Ctrl+W)",
+    tip_scale: "Размер интерфейса (Ctrl + / Ctrl - / Ctrl 0)",
     tip_clock: "Нажмите для переключения прошедшего / оставшегося времени",
     tip_visualizer: "Нажмите для смены режима (Спектр / Осциллограф / Выкл)",
     tip_cover: "Встроенная обложка — нажмите для открытия Промпта и Тегов",
@@ -2419,6 +2430,7 @@ mod tests {
             assert!(!s.ai_title.is_empty());
             assert!(!s.pl_title.is_empty());
             assert!(!s.search_hint.is_empty());
+            assert!(!s.tip_scale.is_empty());
             assert!(!s.win_assoc_title.is_empty());
             assert!(!s.win_assoc_btn_register.is_empty());
             assert!(!s.ctx_play_file.is_empty());

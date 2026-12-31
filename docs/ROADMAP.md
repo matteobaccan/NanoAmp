@@ -61,6 +61,7 @@ Before assigning a new shortcut, check this table:
 | `Esc` | Clear playlist multi-selection (`SEL`) | Active (Phase 0) |
 | `Ctrl+W` | Toggle Windowshade mini-bar | Active |
 | `Ctrl+A` | Toggle Always on Top | **Active (DO NOT reuse for Select All!)** |
+| `Ctrl +` / `Ctrl -` / `Ctrl 0` | UI scale up / down / reset | Active |
 | `Alt+G` / `Alt+P` / `Alt+E` | Toggle `EQ` / `AI` / `PL` panels | Active |
 | `Delete` | Remove selected/inspected track(s) from playlist (not disk) | Active (Phase 1.1) |
 | `Ctrl+↑` / `Ctrl+↓` | Move selected track(s) up/down in playlist | Active (Phase 1.1) |

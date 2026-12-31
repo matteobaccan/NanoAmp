@@ -34,6 +34,7 @@ use crate::radio::{
     RadioStation, RADIO_BROWSER_COUNTRIES, RADIO_BROWSER_HOME_URL, RECOMMENDED_REPO_URL,
 };
 use crate::tray::{SystemTray, TrayEvent, TrayMenuLabels};
+use crate::ui_scale;
 use crate::win_drag::WindowDragger;
 use eframe::egui;
 use egui::{
@@ -282,6 +283,12 @@ pub struct NanoAmpApp {
     output_devices: Vec<String>,
     devices_rx: Option<Receiver<Vec<String>>>,
     auto_fit_frames: u8,
+    /// Zoom the window was last sized for.
+    applied_zoom: f32,
+    zoom_changed_at: Instant,
+    zoom_resize_pending: bool,
+    /// Window size in points before the last zoom change, restored at the new zoom.
+    settled_window_size: Vec2,
     screenshot_out: Option<PathBuf>,
     screenshot_requested: bool,
     started_at: Instant,
@@ -349,13 +356,19 @@ fn install_compact_fonts(ctx: &egui::Context) {
 impl NanoAmpApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        config: AppConfig,
+        mut config: AppConfig,
         initial_paths: Vec<PathBuf>,
         initial_open_mode: OpenMode,
         single_instance: SingleInstanceGuard,
         screenshot_out: Option<PathBuf>,
     ) -> Self {
         install_compact_fonts(&cc.egui_ctx);
+        config.ui_scale = ui_scale::sanitize(config.ui_scale);
+        // Zoom shortcuts are handled in `update_ui_scale`, which also resizes the window
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(config.ui_scale);
+        let settled_window_size =
+            Vec2::new(ui_scale::BASE_WIDTH, config.initial_window_height());
         single_instance.attach_ctx(cc.egui_ctx.clone());
         ThemePalette::for_theme(config.theme)
             .with_opacity(config.opacity)
@@ -463,6 +476,10 @@ impl NanoAmpApp {
             output_devices: Vec::new(),
             devices_rx,
             auto_fit_frames: 3,
+            applied_zoom: ui_scale::DEFAULT_SCALE,
+            zoom_changed_at: Instant::now(),
+            zoom_resize_pending: false,
+            settled_window_size,
             screenshot_out,
             screenshot_requested: false,
             started_at: Instant::now(),
@@ -547,10 +564,67 @@ impl NanoAmpApp {
     }
 
     fn sync_window_height(&mut self, ctx: &egui::Context) {
-        let current_w = ctx.content_rect().width().max(760.0);
+        let current_w = self.current_window_width(ctx);
         let target_h = self.calc_target_height();
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(current_w, target_h)));
+        request_window_size(ctx, Vec2::new(current_w, target_h));
         self.auto_fit_frames = 3;
+    }
+
+    /// Right after a zoom change the reported window size still belongs to the old zoom.
+    fn zoom_settling(&self) -> bool {
+        self.zoom_changed_at.elapsed() < Duration::from_millis(400)
+    }
+
+    fn current_window_width(&self, ctx: &egui::Context) -> f32 {
+        let width = if self.zoom_settling() {
+            self.settled_window_size.x
+        } else {
+            ctx.content_rect().width()
+        };
+        width.max(ui_scale::BASE_WIDTH)
+    }
+
+    fn set_ui_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        if self.config.ui_scale != scale {
+            self.config.ui_scale = scale;
+            ctx.set_zoom_factor(scale);
+            self.mark_config_dirty();
+        }
+    }
+
+    /// Handles the zoom shortcuts and makes the window follow the UI scale.
+    fn update_ui_scale(&mut self, ctx: &egui::Context) {
+        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+        let pressed = |shortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
+        let scale = self.config.ui_scale;
+        if pressed(&ZOOM_RESET) {
+            self.set_ui_scale(ctx, ui_scale::DEFAULT_SCALE);
+        } else if pressed(&ZOOM_IN) || pressed(&ZOOM_IN_SECONDARY) {
+            self.set_ui_scale(ctx, ui_scale::step(scale, true));
+        } else if pressed(&ZOOM_OUT) {
+            self.set_ui_scale(ctx, ui_scale::step(scale, false));
+        }
+
+        // Resize one frame after the new zoom becomes active: window sizes are converted with
+        // the active zoom, and the monitor size reported in points lags one frame behind it.
+        let zoom = ctx.zoom_factor();
+        if (zoom - self.applied_zoom).abs() > 0.001 {
+            self.applied_zoom = zoom;
+            self.zoom_changed_at = Instant::now();
+            self.zoom_resize_pending = true;
+            ctx.request_repaint();
+        } else if self.zoom_resize_pending {
+            self.zoom_resize_pending = false;
+            let min_size = ui_scale::fit_to_monitor(ui_scale::MIN_SIZE, monitor_size(ctx), zoom);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
+            // At least the default size, so a window cut to the monitor at a larger scale
+            // grows back at a smaller one
+            let default_size = Vec2::new(ui_scale::BASE_WIDTH, self.calc_target_height());
+            request_window_size(ctx, self.settled_window_size.max(default_size));
+            self.auto_fit_frames = 3;
+        } else if !self.zoom_settling() {
+            self.settled_window_size = ctx.content_rect().size();
+        }
     }
 
     fn switch_output_device(&mut self, new_dev: Option<String>, ctx: &egui::Context) {
@@ -3431,6 +3505,30 @@ impl NanoAmpApp {
                             }
                         }
                     });
+
+                // UI scale selector
+                egui::ComboBox::from_id_salt("scale_selector")
+                    .selected_text(
+                        RichText::new(ui_scale::label(self.config.ui_scale))
+                            .font(FontId::monospace(9.5))
+                            .color(pal.title_text),
+                    )
+                    .width(44.0)
+                    .show_ui(ui, |ui| {
+                        for scale in ui_scale::PRESETS {
+                            if ui
+                                .selectable_label(
+                                    self.config.ui_scale == scale,
+                                    ui_scale::label(scale),
+                                )
+                                .clicked()
+                            {
+                                self.set_ui_scale(ctx, scale);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(s.tip_scale);
 
                 if led_toggle_pill(ui, "W", self.config.windowshade, pal.lcd_cyan, pal)
                     .on_hover_text(s.tip_shade)
@@ -7337,6 +7435,7 @@ impl eframe::App for NanoAmpApp {
             }
             self.sync_window_height(ctx);
         }
+        self.update_ui_scale(ctx);
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_time).as_secs_f32();
         self.last_frame_time = now;
@@ -7483,8 +7582,8 @@ impl eframe::App for NanoAmpApp {
             let exact_h = (measured_content_h + 8.0 + footer_h).ceil();
             let screen = ctx.content_rect();
             if (screen.height() - exact_h).abs() > 1.5 {
-                let w = screen.width().max(760.0);
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, exact_h)));
+                let w = self.current_window_width(ctx);
+                request_window_size(ctx, Vec2::new(w, exact_h));
                 ctx.request_repaint();
             }
         }
@@ -8192,6 +8291,16 @@ fn handle_borderless_resize(ctx: &egui::Context) {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
         }
     }
+}
+
+fn monitor_size(ctx: &egui::Context) -> Option<Vec2> {
+    ctx.input(|i| i.viewport().monitor_size)
+}
+
+/// Resizes the window, never beyond the visible part of its monitor.
+fn request_window_size(ctx: &egui::Context, size: Vec2) {
+    let size = ui_scale::fit_to_monitor(size, monitor_size(ctx), ctx.zoom_factor());
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
 }
 
 fn paint_resize_grip(ctx: &egui::Context, pal: ThemePalette) {

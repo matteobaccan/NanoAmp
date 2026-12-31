@@ -2,6 +2,17 @@
 
 All notable changes to **NanoAmp** will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **UI scale** (`75%`, `85%`, `100%`, `125%`, `150%`): titlebar selector plus `Ctrl +` / `Ctrl -` / `Ctrl 0`, persisted as `ui_scale` in `config.json`. The window now resizes together with its content.
+
+### Changed
+- The `AI` panel is closed by default on new installations, so the first window is `760x462` instead of `760x778`. Saved configurations keep their panels.
+
+### Fixed
+- The window no longer opens or grows larger than its monitor, e.g. on `1366x768` laptops (#20).
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

@@ -125,6 +125,7 @@ You can also drag and drop any folder, audio file, or `.m3u`/`.m3u8` playlist di
 | `R` | Cycle Repeat (`Off` → `All` → `One`) |
 | `Ctrl + W` | Toggle **Windowshade** compact mini-bar |
 | `Ctrl + A` | Toggle **Always on Top** |
+| `Ctrl + +` / `Ctrl + -` / `Ctrl + 0` | **UI scale** up / down / reset (`75%` – `150%`, also in the titlebar) |
 | `Alt + G` | Toggle Graphic Equalizer (`EQ`) |
 | `Alt + P` | Toggle AI Prompt & Tag Inspector (`AI`) |
 | `Alt + E` | Toggle Playlist Editor (`PL`) |

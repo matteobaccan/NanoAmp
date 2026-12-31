@@ -15,6 +15,7 @@ mod radio;
 mod single_instance;
 mod tray;
 mod ui;
+mod ui_scale;
 mod win_assoc;
 mod win_drag;
 
@@ -125,15 +126,18 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let initial_h = config.initial_window_height();
+    // The scale is only applied once the app runs, so size the first window for it here
+    let ui_scale = ui_scale::sanitize(config.ui_scale);
+    let initial_size =
+        egui::Vec2::new(ui_scale::BASE_WIDTH, config.initial_window_height()) * ui_scale;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("NanoAmp — Winamp-Style AI MP3 Player")
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(true)
-        .with_inner_size([760.0, initial_h])
-        .with_min_inner_size([680.0, 66.0])
+        .with_inner_size(initial_size)
+        .with_min_inner_size(ui_scale::MIN_SIZE * ui_scale)
         .with_drag_and_drop(true);
 
     if let Some(icon) = load_embedded_icon() {

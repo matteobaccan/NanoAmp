@@ -55,6 +55,7 @@ This document captures the architecture, design constraints, coding conventions,
 │   ├── os_keys.rs                # Native Win32 Global Hotkeys & Media Keys (RegisterHotKey on hidden HWND_MESSAGE)
 │   ├── tray.rs                   # Native Win32 System Tray (Shell_NotifyIconW), localized context menu & red REC LED icon badge
 │   ├── win_drag.rs               # Multi-monitor mixed-DPI physical-pixel borderless dragger + magnetic edge snap & dock (Win32)
+│   ├── ui_scale.rs               # UI scale presets + window size clamping to the monitor
 │   └── ui/
 │       ├── theme.rs              # Theme palettes (NanoAmp hardware chrome & NanoAmp Classic) + 0%–100% opacity
 │       └── mod.rs                # Borderless Winamp UI: Deck, LCD, EQ, AI/Radio Inspector, Playlist, Radio, Windowshade
