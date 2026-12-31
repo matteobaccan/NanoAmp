@@ -2,10 +2,13 @@
 
 All notable changes to **NanoAmp** will be documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-31
 
 ### Added
 - **UI scale** (`75%`, `85%`, `100%`, `125%`, `150%`): titlebar selector plus `Ctrl +` / `Ctrl -` / `Ctrl 0`, persisted as `ui_scale` in `config.json`. The window now resizes together with its content.
+- **Open from the command line and Explorer**: files and folders passed to `nanoamp` start playing (`--enqueue` adds them instead) and are forwarded to the running instance.
+- **Windows integration** (`DEF`, `--register` / `--unregister`): per-user default player and context menu registration.
+- **Mute** (`M`) and **Undo / Redo** (`Ctrl+Z` / `Ctrl+Y`) for playlist and radio edits.
 
 ### Changed
 - The `AI` panel is closed by default on new installations, so the first window is `760x462` instead of `760x778`. Saved configurations keep their panels.
