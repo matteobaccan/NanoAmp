@@ -22,7 +22,7 @@ This document is the **single source of truth** for implemented features (post-`
    - Never add external DLLs, FFmpeg, VLC, OpenSSL, WebView2, or Electron.
    - Windows binary must keep `+crt-static` and depend strictly on built-in Windows OS DLLs (`dumpbin /DEPENDENTS`).
 2. **Rust Toolchain**:
-   - Must compile cleanly with **0 warnings** on pinned Rust **`1.100.1`** (`rust-toolchain.toml`) across Windows, Linux, and macOS (`.github/workflows/ci.yml`).
+   - Must compile cleanly with **0 warnings** on pinned Rust **`1.101.0`** (`rust-toolchain.toml`) across Windows, Linux, and macOS (`.github/workflows/ci.yml`).
 3. **10-Language Localization & Subsetted Font Safety**:
    - Every user-visible string MUST be added to all **10 languages** (`EN, IT, ES, FR, DE, PT, NL, PL, TR, RU`) in `src/i18n.rs`.
    - Embedded fonts (`assets/fonts/Ubuntu-Light.ttf` and `Hack-Regular.ttf`) are subsetted to:

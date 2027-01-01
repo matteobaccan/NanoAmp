@@ -10,7 +10,7 @@ This document captures the architecture, design constraints, coding conventions,
 - **Repository**: `https://github.com/matteobaccan/NanoAmp`
 - **Website (GitHub Pages)**: `https://matteobaccan.github.io/NanoAmp/` (deployed from `site/` via `.github/workflows/pages.yml`)
 - **License**: **MIT**
-- **Rust Toolchain**: Pinned to **`1.100.1`** in `rust-toolchain.toml`, `Cargo.toml`, and GitHub Actions workflows.
+- **Rust Toolchain**: Pinned to **`1.101.0`** in `rust-toolchain.toml`, `Cargo.toml`, and GitHub Actions workflows.
 - **Zero External Runtime Dependencies (`Mono-EXE`)**:
   - Single standalone executable with no FFmpeg, VLC, Electron, WebView2, OpenSSL, or external DLLs.
   - Windows release links MSVC CRT statically (`+crt-static`, `/OPT:REF`, `/OPT:ICF` in `.cargo/config.toml`).

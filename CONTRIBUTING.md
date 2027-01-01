@@ -3,7 +3,7 @@
 Thank you for your interest in contributing to **NanoAmp**!
 
 ## Development Prerequisites
-- **Rust 1.100.1** (pinned automatically via `rust-toolchain.toml`)
+- **Rust 1.101.0** (pinned automatically via `rust-toolchain.toml`)
 - **Windows**: Visual Studio Build Tools with the C++ workload (MSVC linker + Windows SDK)
 - **macOS**: Xcode Command Line Tools
 - **Linux**: Standard C compiler + ALSA/OpenGL dev libraries (`libasound2-dev`, `libgtk-3-dev` for native file dialogs via `rfd`)

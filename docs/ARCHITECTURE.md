@@ -72,7 +72,7 @@ To keep large libraries (hundreds or thousands of MP3s) instant:
 - Full `TrackDetails` (cover art decoding, full lyrics, raw ID3v2/Lofty frame table, C2PA assertions, and sidecar `.json`/`.txt`) are loaded on demand when a track is clicked or played (< 2 ms per track).
 
 ## Portable Mono-EXE & Binary Size Optimization
-NanoAmp is pinned to **Rust 1.100.1** (`rust-toolchain.toml`) and aggressively optimized for binary size (~6.6 MB standalone Windows mono-exe, ~3.0 MB release ZIP):
+NanoAmp is pinned to **Rust 1.101.0** (`rust-toolchain.toml`) and aggressively optimized for binary size (~6.6 MB standalone Windows mono-exe, ~3.0 MB release ZIP):
 - `[profile.release]`: `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`, `overflow-checks = false`.
 - **Feature & crate pruning**: disables unused features (`default_fonts`, `accesskit`, `persistence`, `web_screen_reader`, `bmp`/`gif`/`webp`, unused audio codecs), strips `log`/`tracing` calls at compile time (`release_max_level_off`), and uses zero-dependency built-in implementations for 1024-pt FFT, RFC 8949 CBOR/C2PA decoding, recursive folder scanning, and OS config path resolution.
 - **Subsetted & deflate-compressed embedded assets** (`build.rs`): compresses the bundled CC0 radio directory (`assets/recommended-radio-streams.m3u`) and subsetted UI fonts (`assets/fonts/Ubuntu-Light.ttf` + `Hack-Regular.ttf`, ~58 KB compressed covering all 10 UI languages) with raw deflate at build time and inflates them on startup.
