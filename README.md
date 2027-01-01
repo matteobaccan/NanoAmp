@@ -18,7 +18,7 @@
   <a href="https://github.com/matteobaccan/NanoAmp/actions/workflows/ci.yml"><img src="https://github.com/matteobaccan/NanoAmp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/matteobaccan/NanoAmp/releases"><img src="https://img.shields.io/badge/version-v0.4.0-00EC68?style=flat-square" alt="Version: v0.3.0" /></a>
   <a href="https://github.com/matteobaccan/NanoAmp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-00EC68?style=flat-square" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/rust-1.100.1-FFC642?style=flat-square" alt="Rust 1.100.1" />
+  <img src="https://img.shields.io/badge/rust-1.101.0-FFC642?style=flat-square" alt="Rust 1.101.0" />
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-50DEFF?style=flat-square" alt="Cross-platform" />
   <img src="https://img.shields.io/badge/binary-Single%20Mono--EXE-00EC68?style=flat-square" alt="Single Mono-EXE" />
   <img src="https://img.shields.io/badge/i18n-10%20Languages-FFC642?style=flat-square" alt="10 Languages" />

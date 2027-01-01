@@ -291,7 +291,7 @@
       dl_titlebar: "GET NANOAMP // WINDOWS · MACOS · LINUX",
       dl_heading: "Ready in Seconds",
       dl_desc:
-        "Download a pre-built standalone binary from GitHub Releases, or compile NanoAmp yourself with Rust 1.100.1.",
+        "Download a pre-built standalone binary from GitHub Releases, or compile NanoAmp yourself with Rust 1.101.0.",
       dl_releases: "GitHub Releases",
       dl_arch: "Architecture Docs",
       dl_meta: "Metadata & C2PA Guide",
@@ -389,7 +389,7 @@
       dl_titlebar: "OTTIENI NANOAMP // WINDOWS · MACOS · LINUX",
       dl_heading: "Pronto in Pochi Secondi",
       dl_desc:
-        "Scarica il binario standalone dalle GitHub Releases oppure compila NanoAmp in autonomia con Rust 1.100.1.",
+        "Scarica il binario standalone dalle GitHub Releases oppure compila NanoAmp in autonomia con Rust 1.101.0.",
       dl_releases: "GitHub Releases",
       dl_arch: "Architettura",
       dl_meta: "Guida Metadati & C2PA",
